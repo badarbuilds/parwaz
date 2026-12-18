@@ -1,0 +1,243 @@
+# Parwaz signed release: tag vX.Y.Z -> GitHub Release with the NSIS
+# installer, its updater signature (.sig) and latest.json, which is what
+# installed copies poll for in-app updates:
+#   https://github.com/badarbuilds/parwaz/releases/latest/download/latest.json
+# (endpoint + pubkey: src-tauri/tauri.conf.json plugins.updater;
+#  process + bridge caveat: packaging/UPDATER.md)
+#
+# REQUIRES repo secret TAURI_SIGNING_PRIVATE_KEY (Settings -> Secrets and
+# variables -> Actions). The value is the contents of the private key file
+# kept OUTSIDE the repo (~/workspace/parwaz/updater-keys/parwaz-updater.key
+# on the coordinator machine) and must be pasted by a human into GitHub
+# settings — never commit it, never print it. The key was generated without
+# a password, so TAURI_SIGNING_PRIVATE_KEY_PASSWORD stays unset/empty.
+# Without the secret this workflow fails fast at the preflight step instead
+# of publishing an unsigned release the updater would refuse.
+#
+# Conventions mirror build-windows.yml: same pinned action SHAs (checkout,
+# setup-python), same Rust/Node pins, static CRT. setup-node/actions-cache
+# remain unpinned v4 there and here (flagged in build-windows.yml header).
+# The release itself is created with the preinstalled gh CLI, so no extra
+# third-party action is introduced.
+#
+# NOTE: workflow files cannot be pushed by the GitHub App used for snapshot
+# sync; this file must be uploaded via Chrome (github.com web UI) like
+# build-windows.yml was. Until then, tagging will not trigger anything.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Manual re-run for an existing tag (e.g. the tag was pushed before this
+  # workflow reached GitHub, or a release run failed after tagging). The
+  # tag must already exist and match the version in tauri.conf.json at
+  # that tag; this never creates a tag or releases uncommitted code.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to release (e.g. v0.1.2)"
+        required: true
+        type: string
+
+# Creating the GitHub Release needs write access; nothing else does.
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The tag being released: the pushed tag, or the workflow_dispatch input.
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  RUST_TOOLCHAIN: "1.98.1"
+  NODE_VERSION: "22.11.0"
+  PYTHONDONTWRITEBYTECODE: "1"
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: "-C target-feature=+crt-static"
+
+jobs:
+  release:
+    name: release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # Build exactly the tagged code, also on manual dispatch.
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      # The tag, tauri.conf.json and the other version manifests must agree,
+      # or installed copies compare against the wrong version and either
+      # never update or update-loop. check-version.py asserts the manifests
+      # agree with each other; this step asserts the tag agrees with them.
+      - name: Tag matches app version
+        shell: bash
+        run: |
+          python packaging/check-version.py
+          python - <<'PY'
+          import json, os, re, sys
+          tag = os.environ["RELEASE_TAG"]
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              sys.exit(f"release tag {tag!r} is not vX.Y.Z")
+          version = json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"]
+          if tag != f"v{version}":
+              sys.exit(f"tag {tag} does not match tauri.conf.json version {version}; "
+                       "bump the version files first (see packaging/UPDATER.md)")
+          print(f"release version: {version}")
+          PY
+      - name: Signing secret present (fail fast, never publish unsigned)
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY repo secret is not set. Add it in Settings -> Secrets and variables -> Actions (see packaging/UPDATER.md). Refusing to build an unsigned release."
+            exit 1
+          fi
+          echo "signing secret present (value not printed)"
+      # UNPINNED action (same as build-windows.yml).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      # UNPINNED action (same as build-windows.yml).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ env.RUSTFLAGS }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - uses: actions/cache@v4
+        with:
+          path: packaging/out/python-embed.zip
+          key: python-embed-3.13.17-9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38
+      - name: Build UI
+        shell: bash
+        run: |
+          if [ -f ui/package-lock.json ]; then
+            npm --prefix ui ci
+          else
+            echo "::warning::ui/package-lock.json missing; using npm install (unlocked)"
+            npm --prefix ui install
+          fi
+          npm --prefix ui run build
+      - name: Generate app icons
+        shell: bash
+        run: |
+          python -m pip install --quiet pillow
+          python src-tauri/icons/generate_icons.py
+      - name: Stage brain (embeddable Python + brain tree)
+        shell: pwsh
+        run: packaging/stage-brain.ps1 -HostPython python
+      # createUpdaterArtifacts=true (tauri.conf.json) makes the CLI emit
+      # <installer>.sig next to the NSIS installer, signed with the secret
+      # key. Installed copies verify it against the pubkey baked into the
+      # app; a mismatch is refused before anything installs.
+      - name: Tauri build (NSIS + signed updater artifacts)
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: ./ui/node_modules/.bin/tauri.cmd build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":true}}'
+      - name: Locate installer and signature
+        id: installer
+        shell: pwsh
+        run: |
+          $found = @(Get-ChildItem -Path target, src-tauri/target -Recurse -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'bundle[\\/]nsis' })
+          if ($found.Count -ne 1) { throw "expected one NSIS installer, found $($found.Count): $($found.FullName -join ', ')" }
+          $sig = "$($found[0].FullName).sig"
+          if (-not (Test-Path $sig)) { throw "updater signature missing: $sig (createUpdaterArtifacts/signing key problem)" }
+          Write-Host "installer: $($found[0].FullName)"
+          Write-Host "signature: $sig"
+          "path=$($found[0].FullName)" >> $env:GITHUB_OUTPUT
+          "name=$($found[0].Name)" >> $env:GITHUB_OUTPUT
+          "sig=$sig" >> $env:GITHUB_OUTPUT
+      - name: Silent install / check / silent uninstall
+        shell: pwsh
+        run: packaging/check-nsis.ps1 -Installer "${{ steps.installer.outputs.path }}"
+      # Tauri v2 updater manifest. "signature" is the .sig file contents;
+      # "url" is the installer's asset URL in this same release. The
+      # releases/latest/download/latest.json endpoint resolves to the
+      # newest non-draft, non-prerelease release, so publish normally.
+      - name: Generate latest.json
+        shell: bash
+        env:
+          INSTALLER_NAME: ${{ steps.installer.outputs.name }}
+          SIG_PATH: ${{ steps.installer.outputs.sig }}
+        run: |
+          python - <<'PY'
+          import datetime, json, os
+          version = json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"]
+          signature = open(os.environ["SIG_PATH"], encoding="utf-8").read().strip()
+          manifest = {
+              "version": version,
+              "notes": f"Parwaz {version}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": {
+                  "windows-x86_64": {
+                      "signature": signature,
+                      "url": f"https://github.com/badarbuilds/parwaz/releases/download/v{version}/{os.environ['INSTALLER_NAME']}",
+                  }
+              },
+          }
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          print(json.dumps({**manifest, "platforms": {"windows-x86_64": {"signature": "<from .sig>", "url": manifest["platforms"]["windows-x86_64"]["url"]}}}, indent=2))
+          PY
+      - name: Create GitHub Release (installer + .sig + latest.json)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALLER_PATH: ${{ steps.installer.outputs.path }}
+          SIG_PATH: ${{ steps.installer.outputs.sig }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          notes="Parwaz ${version}. Installed copies that already have the in-app updater update to this version automatically; older copies (0.1.0) install this exe manually once, then update in-app from then on. See packaging/UPDATER.md."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "release $RELEASE_TAG exists; replacing assets"
+            gh release upload "$RELEASE_TAG" "$INSTALLER_PATH" "$SIG_PATH" latest.json --clobber
+          else
+            gh release create "$RELEASE_TAG" "$INSTALLER_PATH" "$SIG_PATH" latest.json \
+              --title "Parwaz ${version}" --notes "$notes"
+          fi
+      # Prove the endpoint installed copies poll actually serves this
+      # release. Warning-only: re-running an older tag legitimately leaves
+      # a newer release as "latest".
+      - name: Verify latest.json endpoint
+        shell: bash
+        run: |
+          version="${RELEASE_TAG#v}"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL "https://github.com/badarbuilds/parwaz/releases/latest/download/latest.json" -o /tmp/latest-check.json; then
+              break
+            fi
+            echo "latest.json not reachable yet (attempt $attempt); retrying"
+            sleep 10
+          done
+          python - "$version" <<'PY'
+          import json, sys
+          try:
+              manifest = json.load(open("/tmp/latest-check.json", encoding="utf-8"))
+          except Exception as error:
+              print(f"::warning::could not read latest.json from the releases/latest endpoint: {error}")
+              raise SystemExit(0)
+          if manifest.get("version") == sys.argv[1]:
+              print(f"latest.json endpoint serves {sys.argv[1]}; installed copies will see this update")
+          else:
+              print(f"::warning::latest.json serves {manifest.get('version')}, not {sys.argv[1]} "
+                    "(expected only when re-running an older tag; otherwise check the release is published, not draft/prerelease)")
+          PY
