@@ -11,6 +11,21 @@
 // main window) can wire it in with a button + status line. See
 // packaging/UPDATER.md for the release process and the bridge caveat.
 //
+// Integration (main window only — one check per launch, never in the
+// companion/command/settings windows):
+//
+//   import { initUpdaterAutoCheck } from './updater';
+//   import { loadSettings } from './store';
+//   initUpdaterAutoCheck({ enabled: () => loadSettings().checkUpdates });
+//
+// That checks ~10s after startup and, only when a newer signed release
+// exists, shows the built-in banner: "Parwaz X.Y.Z is available" ->
+// [Download and install] (progress %) -> [Restart Parwaz]. Up-to-date,
+// offline and not-configured outcomes stay silent (logged only) so startup
+// is never blocked or nagged. Pass onAvailable to render your own UI
+// instead of the banner; Settings keeps using checkForUpdates() +
+// installUpdate() for the manual "Check for updates" button.
+//
 // Requires (coordinator adds to ui/package.json — not in Lane D's scope;
 // versions match the exact-pinned Rust plugins in src-tauri/Cargo.toml):
 //   "@tauri-apps/plugin-updater": "2.12.0"
@@ -32,6 +47,10 @@ export const UPDATE_STRINGS = {
   downloading: 'Downloading update…',
   downloadingPercent: (percent: number): string => `Downloading update… ${percent}%`,
   installing: 'Installing update… Parwaz will restart.',
+  readyToRestart: 'Update installed. Restart Parwaz to finish.',
+  restartButton: 'Restart Parwaz',
+  laterButton: 'Later',
+  tryAgainButton: 'Try again',
   offline: 'Could not check for updates. Check your internet connection and try again.',
   notConfigured: 'Updates are not set up in this build yet.',
   browserPreview: 'Updates only work in the installed Parwaz app.',
@@ -166,6 +185,7 @@ export async function checkForUpdates(): Promise<UpdateCheck> {
 export async function installUpdate(
   update: Update,
   onProgress?: (progress: UpdateProgress) => void,
+  options?: { relaunchAfter?: boolean },
 ): Promise<void> {
   let downloadedBytes = 0;
   let totalBytes: number | null = null;
@@ -192,6 +212,16 @@ export async function installUpdate(
     }
   });
 
+  // Default: restart straight away (Settings one-click flow). The startup
+  // banner passes relaunchAfter:false so it can show an explicit
+  // [Restart Parwaz] step instead of restarting under the user.
+  if (options?.relaunchAfter !== false) {
+    await relaunch();
+  }
+}
+
+/** Restart Parwaz now (the final step after an update installs). */
+export async function restartParwaz(): Promise<void> {
   await relaunch();
 }
 
@@ -209,4 +239,143 @@ export async function checkAndInstall(
     await installUpdate(result.update, onProgress);
   }
   return result;
+}
+
+export interface AutoUpdateOptions {
+  /**
+   * Master switch, evaluated when the delayed check fires (so toggling the
+   * setting during the delay is honoured). Wire to the Settings
+   * "check for updates" toggle. Default: true.
+   */
+  enabled?: boolean | (() => boolean);
+  /** Wait this long after startup before checking. Default: 10s. */
+  delayMs?: number;
+  /**
+   * Called only when a newer signed release exists. When provided, it
+   * replaces the built-in banner (render your own Update available /
+   * Install / Restart UI from the UpdateCheck + installUpdate()).
+   */
+  onAvailable?: (result: UpdateCheck) => void;
+  /** Called with every outcome (for logging); never shown to the user. */
+  onResult?: (result: UpdateCheck) => void;
+}
+
+let autoCheckStarted = false;
+
+/**
+ * Check for updates once, shortly after startup. Call from the main
+ * window only. Never throws and never blocks startup: up-to-date, offline
+ * and not-configured results are silent; an available update shows the
+ * banner (or calls onAvailable). Safe to call more than once — only the
+ * first call in a process does anything.
+ */
+export function initUpdaterAutoCheck(options: AutoUpdateOptions = {}): void {
+  if (autoCheckStarted || typeof window === 'undefined') return;
+  autoCheckStarted = true;
+  const delayMs = options.delayMs ?? 10_000;
+  window.setTimeout(() => {
+    const enabled = typeof options.enabled === 'function'
+      ? options.enabled()
+      : options.enabled !== false;
+    if (!enabled) return;
+    void checkForUpdates().then((result) => {
+      options.onResult?.(result);
+      if (result.state !== 'available' || !result.update) return;
+      if (options.onAvailable) {
+        options.onAvailable(result);
+      } else {
+        showUpdateBanner(result);
+      }
+    });
+  }, delayMs);
+}
+
+/**
+ * Built-in "update available" banner: a small card in the corner of the
+ * main window with the full flow — Download and install (with progress),
+ * then Restart Parwaz; Later dismisses until the next launch. Plain DOM +
+ * inline styles on the app's CSS variables, so it needs no stylesheet and
+ * matches light/dark themes. No exe handling is ever shown to the user.
+ */
+export function showUpdateBanner(result: UpdateCheck): void {
+  if (!result.update || typeof document === 'undefined') return;
+  document.getElementById('parwaz-update-banner')?.remove();
+
+  const card = document.createElement('div');
+  card.id = 'parwaz-update-banner';
+  card.setAttribute('role', 'status');
+  card.style.cssText = [
+    'position:fixed', 'right:16px', 'bottom:16px', 'z-index:9999',
+    'max-width:340px', 'padding:14px 16px', 'border-radius:12px',
+    'background:var(--bg,#fff)', 'color:var(--ink,#111)',
+    'border:1px solid var(--hairline,#ddd)',
+    'box-shadow:0 8px 28px rgba(0,0,0,.18)',
+    'font:14px/1.45 system-ui,sans-serif',
+  ].join(';');
+
+  const title = document.createElement('div');
+  title.style.cssText = 'font-weight:600;margin-bottom:4px';
+  title.textContent = result.message;
+
+  const body = document.createElement('div');
+  body.style.cssText = 'opacity:.75;margin-bottom:10px';
+  body.textContent = result.notes
+    ?? 'It installs in place — no need to download anything yourself.';
+
+  const row = document.createElement('div');
+  row.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+
+  const primary = document.createElement('button');
+  primary.type = 'button';
+  primary.textContent = UPDATE_STRINGS.installButton;
+  primary.style.cssText = [
+    'padding:7px 14px', 'border-radius:8px', 'border:1px solid transparent',
+    'background:var(--accent,#111)', 'color:#fff', 'cursor:pointer',
+    'font:inherit', 'font-weight:600',
+  ].join(';');
+
+  const later = document.createElement('button');
+  later.type = 'button';
+  later.textContent = UPDATE_STRINGS.laterButton;
+  later.style.cssText = [
+    'padding:7px 12px', 'border-radius:8px', 'cursor:pointer', 'font:inherit',
+    'background:transparent', 'color:inherit',
+    'border:1px solid var(--hairline,#ddd)',
+  ].join(';');
+  later.addEventListener('click', () => card.remove());
+
+  const startInstall = (): void => {
+    primary.disabled = true;
+    later.disabled = true;
+    body.textContent = UPDATE_STRINGS.downloading;
+    void installUpdate(result.update as Update, (progress) => {
+      body.textContent = progress.phase === 'installing'
+        ? UPDATE_STRINGS.installing
+        : progress.percent !== null
+          ? UPDATE_STRINGS.downloadingPercent(progress.percent)
+          : UPDATE_STRINGS.downloading;
+    }, { relaunchAfter: false }).then(() => {
+      // On Windows the passive installer may already have closed Parwaz;
+      // if we are still here, offer the explicit restart step.
+      body.textContent = UPDATE_STRINGS.readyToRestart;
+      primary.textContent = UPDATE_STRINGS.restartButton;
+      primary.disabled = false;
+      later.disabled = false;
+      primary.onclick = () => { void restartParwaz(); };
+    }).catch((error: unknown) => {
+      console.warn('[parwaz] update install failed', error);
+      body.textContent = UPDATE_STRINGS.failed;
+      primary.textContent = UPDATE_STRINGS.tryAgainButton;
+      primary.disabled = false;
+      later.disabled = false;
+      primary.onclick = startInstall;
+    });
+  };
+  // onclick (not addEventListener): the same button is re-pointed at
+  // Restart / Try again after install, and must not also re-run install.
+  primary.onclick = startInstall;
+
+  row.append(primary, later);
+  card.append(title, body, row);
+  document.body.append(card);
 }

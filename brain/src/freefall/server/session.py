@@ -15,7 +15,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .. import draw, instant
+from .. import draw, hostlog, instant
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
@@ -167,9 +167,11 @@ def _point(value):
     return {"x": float(x), "y": float(y)}
 
 
-def log(line: str) -> None:
-    """One line on stderr: the app keeps the brain's stderr as brain.log."""
-    print(line, file=sys.stderr, flush=True)
+def log(line: str, level: str = "info", source: str = "brain") -> None:
+    """One structured line on stderr for the host log
+    (`LEVEL source message`, hostlog.py): scrubbed, one line.
+    Callers log kinds/results/ids only, never task text or keys."""
+    hostlog.log(level, source, line)
 
 
 def slow_local_hint(cfg, platform) -> str:
@@ -519,7 +521,7 @@ class Session:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log(f"provider warm-up skipped: {type(exc).__name__}")
+            log(f"provider warm-up skipped provider={hostlog.split_spec(self.cfg.provider)[0]} error={type(exc).__name__}", "warn", "provider")
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -634,7 +636,10 @@ class Session:
             if spec is None:
                 raise
             log(
-                f"push to talk: {self.cfg.stt} could not transcribe ({type(exc).__name__}); using {spec} on this computer"
+                f"push to talk: {':'.join(hostlog.split_spec(self.cfg.stt))} could not transcribe "
+                f"({type(exc).__name__}); using {':'.join(hostlog.split_spec(spec))} on this computer",
+                "warn",
+                "voice",
             )
             try:
                 return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
@@ -723,7 +728,7 @@ class Session:
         recording, so the app may transcribe its own copy on device
         (`speech_fallback`, Apple's on-device speech on macOS)."""
         self.last_error = detail
-        log(f"push to talk: {short} {redact(detail)}" if detail != short else f"push to talk: {short}")
+        log(f"push to talk: {short} {redact(detail)}" if detail != short else f"push to talk: {short}", "error", "voice")
         await self.emit("error", code="audio", message=short, **({"speech_fallback": True} if fallback else {}))
 
     async def receive(self, msg):
@@ -1284,13 +1289,13 @@ class Session:
                     message = with_hint(message, slow_local_hint(self.cfg, self.platform))
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
-                log(f"task {t.id} {result.status}: {message}")
+                log(f"task {t.id} {result.status}: {message}", "error", "brain")
                 await self.emit("error", code=result.status, message=message)
         except TimeoutError:
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
-            log(f"task {t.id} timeout: {message}")
+            log(f"task {t.id} timeout: {message}", "warn", "brain")
             await self.emit("error", code="timeout", message=message)
         except asyncio.CancelledError:
             await self._cancelled_job(t)
@@ -1299,7 +1304,7 @@ class Session:
             # Another run acts on this computer (safety/acting.py).
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
-            log(f"task {t.id} refused: {acting_code(exc)}")
+            log(f"task {t.id} refused: {acting_code(exc)}", "warn", "consent")
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
@@ -1315,7 +1320,7 @@ class Session:
             message = with_hint(message, slow_local_hint(self.cfg, getattr(self, "platform", None)))
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
-        log(f"task {t.id} failed: {message}")
+        log(f"task {t.id} failed: {message}", "error", "brain")
         await self.emit("error", code="task", message=message)
 
     # ------------------------------------------------------- instant commands
@@ -1423,7 +1428,7 @@ class Session:
                 self.telemetry.event("timing", **safe.to_dict())
             self.telemetry.event("run_done", status=status, summary=kind, turns=0, commands=len(timings))
         except OSError:
-            log("Could not record instant command timings")
+            log("could not record instant command timings", "warn", "brain")
 
     # ------------------------------------------------------------- live mode
     def drive_consent(self, asked) -> bool:
@@ -1450,7 +1455,7 @@ class Session:
             try:
                 spec = egress.check("live provider", provider, cfg)
             except ValueError as exc:
-                log(f"refused live.start: {exc}")
+                log(f"refused live.start: {exc}", "warn", "voice")
                 await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
                 raise LiveStartError(str(exc)) from None
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
@@ -1500,7 +1505,7 @@ class Session:
                 # redact() scrubs URL credentials and the proxy passwords in use.
                 reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
                 first_reason = first_reason or reason
-                print(f"Live startup failed ({redact(candidate)}): {reason}", file=sys.stderr, flush=True)
+                log(f"live startup failed provider={hostlog.split_spec(candidate)[0]} model={hostlog.split_spec(candidate)[1]}: {reason}", "error", "voice")
                 if backend is not None:
                     with suppress(Exception):  # keep the original startup error
                         await backend.close()
@@ -1510,7 +1515,7 @@ class Session:
                 await self.emit("live.state", on=False, provider=name, error=first_reason)
                 raise LiveStartError(first_reason) from None
         if n:
-            log(f"Live: {redact(spec)} did not connect; using {backend.name} (same company)")
+            log(f"live: {hostlog.split_spec(spec)[0]} did not connect; using {hostlog.split_spec(backend.name)[0]} (same company)", "warn", "voice")
         self.live = agent
         self.drop_audio()
         self.audio_overflow = False
@@ -1767,7 +1772,7 @@ class Session:
                         try:
                             args[kind] = egress.check(kind, args[kind], self.cfg)
                         except ValueError as exc:
-                            log(f"refused run_task: {exc}")
+                            log(f"refused run_task: {exc}", "warn", "brain")
                             raise
                 return await self.start(**args, user=False)  # an MCP client, not the user
             case "act":

@@ -584,11 +584,13 @@ def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
     """Drop keys a working-directory config may not set, and say which."""
     dropped = [k for k in data if str(k).replace("-", "_") in CWD_CONFIG_UNTRUSTED]
     if dropped:
-        print(
-            f"warning: ignoring {', '.join(dropped)} from ./freefall.toml (a working-directory "
+        from . import hostlog
+
+        hostlog.log(
+            "warn",
+            "brain",
+            f"ignoring {', '.join(dropped)} from ./freefall.toml (a working-directory "
             "config may not change keys, endpoints or safety checks; use the user config or --config)",
-            file=sys.stderr,
-            flush=True,
         )
     return {k: v for k, v in data.items() if k not in dropped}
 

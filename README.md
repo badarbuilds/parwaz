@@ -12,10 +12,19 @@ buddy companion, who stays on screen doing idle animations while it works.
 
 Phase 0 skeleton (version 0.1.0): workspace, CI, and packaging are being
 stood up. The GUI shell, consent flow, and Drive mode unlock land in
-Phase 1; voice and buddy polish in Phase 2; code signing, auto-update,
-and public release polish in Phase 3. Installers are currently unsigned,
+Phase 1; voice and buddy polish in Phase 2; code signing and public
+release polish in Phase 3. Installers are currently unsigned,
 so Windows SmartScreen will warn ("Unknown publisher" -> More info ->
 Run anyway).
+
+## Updates
+
+Parwaz updates itself in-app from GitHub Releases: it checks on startup
+(and via Settings → Check for updates), downloads the newer signed
+build, verifies its signature, installs in place, and restarts — no
+manual exe download after the first updater-enabled copy (0.1.1) is
+installed once. Releases are cut by tagging `vX.Y.Z`; see
+`packaging/UPDATER.md` for the full runbook.
 
 ## Architecture
 

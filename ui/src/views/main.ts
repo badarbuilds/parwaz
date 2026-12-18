@@ -14,7 +14,7 @@
 // Consent/confirmation cards are installed here (installCardListeners +
 // session-event requests). Activation re-runs on every show/focus.
 import { Buddy } from '../buddy';
-import { TaskRunner, activateCommandBar, hideWindow, inTauri, openSettings } from '../bridge';
+import { TaskRunner, activateCommandBar, hideWindow, inTauri, invokeRaw, openSettings } from '../bridge';
 import { addHistory, updateHistory } from '../history-store';
 import { icon } from '../icons';
 import { PROVIDERS } from '../providers';
@@ -23,7 +23,9 @@ import {
   submitTask, type SessionEventUi,
 } from '../session';
 import { MODES, loadSettings, saveSettings, type Mode } from '../store';
+import { initUpdaterAutoCheck } from '../updater';
 import { installCardListeners, showConfirmationCard, showConsentCard } from './cards';
+import { mountLogsNavBadge } from './logs';
 import { renderHistory } from './history';
 import { esc, h, modeSegmented, onWindowShown, previewBanner, setPill, statusPill } from './shared';
 import { loadSavedTarget, renderTargetPicker, type TargetApp } from './target-picker';
@@ -66,7 +68,36 @@ export function renderMain(root: HTMLElement): void {
   barBtn.addEventListener('click', () => void activateCommandBar());
   const settingsBtn = h(`<button class="btn btn-secondary" type="button">${icon('settings', 16)}Settings</button>`);
   settingsBtn.addEventListener('click', () => void openSettings());
-  actions.append(pill, barBtn, settingsBtn);
+  const logsBtn = h(`<button class="btn btn-secondary" type="button">${icon('layers', 16)}Logs</button>`) as HTMLButtonElement;
+  logsBtn.addEventListener('click', () => {
+    if (inTauri()) {
+      void openSettings('logs');
+    } else {
+      // Browser preview has no settings window; navigate to the surface.
+      window.location.search = '?view=settings&tab=logs';
+    }
+  });
+  // Error-count badge (hidden when zero / in preview), same as Settings.
+  mountLogsNavBadge(logsBtn);
+  actions.append(pill, barBtn, logsBtn, settingsBtn);
+
+  // Auto-update check, main window only, ~10s after startup and never
+  // blocking it. Only an available signed update is visible (built-in
+  // banner: Download and install -> Restart Parwaz); every outcome is
+  // written to the host log under source "updater". The toggle is read
+  // when the delayed check fires, so Settings changes are honoured.
+  initUpdaterAutoCheck({
+    enabled: () => loadSettings().checkUpdates,
+    onResult: (result) => {
+      if (!inTauri()) return;
+      void invokeRaw('frontend_log', {
+        level: result.state === 'available' || result.state === 'up-to-date' ? 'info' : 'warn',
+        source: 'updater',
+        message: `Update check: ${result.state}${result.version ? ` (${result.version})` : ''} — ${result.message}`,
+        detail: null,
+      }).catch(() => undefined);
+    },
+  });
 
   const modeDesc = h(`<div class="mode-desc"></div>`);
   const targetWrap = h(`<div hidden></div>`);

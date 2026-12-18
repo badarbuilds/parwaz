@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-client-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "freefall-protocol",
  "getrandom 0.4.4",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-windows"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "freefall-client-core",
  "windows 0.62.2",
@@ -2795,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "parwaz-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "freefall-windows",
  "keyring",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "parwaz-session"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "freefall-client-core",
  "freefall-protocol",

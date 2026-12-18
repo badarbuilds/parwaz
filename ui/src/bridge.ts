@@ -32,7 +32,7 @@
 import type { Mode } from './store';
 
 /** True while task execution is simulated (Phase 0). UI labels rely on it. */
-export const APP_VERSION = '0.1.1';
+export const APP_VERSION = '0.1.2';
 
 /** True only in the browser preview (no Tauri host): tasks simulate. */
 export const IS_PREVIEW = typeof window === 'undefined' || !('__TAURI__' in window);

@@ -1,0 +1,138 @@
+/* Logs view (views/logs.ts). Composes only from tokens.css values and
+   the components.css kit (.btn/.badge/.field/.segmented/.card/.pill).
+   Light-first; dark comes free from the token swap. No gradients/glow.
+
+   Scroll contract: .logs-view is a column flex with min-height:0 and
+   the list card flexes into whatever height the host surface gives it,
+   so .logs-list (overflow-y:auto) scrolls internally at 760x520
+   instead of pushing the toolbar off screen. The max-height cap keeps
+   the same behaviour when embedded in an auto-height parent (a
+   settings tab whose content pane scrolls): the list still gets a
+   bounded box and scrolls itself. */
+.logs-view {
+  display: flex; flex-direction: column; gap: var(--sp-3);
+  height: 100%; min-height: 0; min-width: 0;
+}
+
+.logs-head { margin-top: 0; gap: var(--sp-3); flex-wrap: wrap; }
+.logs-head-slim { display: flex; align-items: center; justify-content: space-between; }
+.logs-title-wrap { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex-wrap: wrap; }
+.logs-head-right { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.logs-sub { color: var(--ink-2); font-size: var(--text-callout); line-height: var(--lh-callout); }
+.logs-demo-note { margin-bottom: 0; }
+
+.logs-badge-error {
+  background: var(--danger-soft); color: var(--danger); border-color: transparent;
+}
+
+/* ---------- Toolbar ---------- */
+.logs-toolbar { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.logs-toolbar .segmented { align-self: flex-start; }
+.logs-filter-row { display: flex; gap: var(--sp-2); flex-wrap: wrap; min-width: 0; }
+.logs-search { flex: 1 1 200px; min-width: 0; }
+.logs-source { flex: 0 1 180px; min-width: 140px; width: auto; }
+.logs-actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; align-items: center; }
+.logs-clear { color: var(--danger); }
+.logs-clear:hover:not(:disabled) { background: var(--danger-soft); color: var(--danger); }
+.logs-confirm { display: inline-flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
+.logs-confirm[hidden] { display: none; }
+.logs-status { min-height: var(--lh-callout); }
+.logs-status:empty { min-height: 0; }
+
+/* ---------- List card ---------- */
+.logs-card {
+  position: relative;
+  flex: 1 1 auto; min-height: 200px;
+  max-height: calc(100vh - 280px);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.logs-list {
+  flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  overscroll-behavior: contain; user-select: text;
+}
+.logs-jump {
+  position: absolute; right: var(--sp-3); bottom: var(--sp-3);
+  box-shadow: var(--shadow-floating);
+}
+.logs-jump[hidden] { display: none; }
+.logs-footer { overflow-wrap: anywhere; }
+.logs-footer:empty { display: none; }
+
+.logs-empty {
+  display: flex; flex-direction: column; align-items: center; gap: var(--sp-2);
+}
+.logs-empty-title { font-weight: 600; color: var(--ink); }
+
+/* ---------- Entry rows ---------- */
+.logs-row { border-left: 3px solid transparent; }
+.logs-row + .logs-row { border-top: 1px solid var(--hairline); }
+.logs-row.logs-level-error { border-left-color: var(--danger); }
+.logs-row.logs-level-warn { border-left-color: var(--hold); }
+.logs-row-main {
+  display: flex; align-items: flex-start; gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3); min-width: 0;
+}
+.logs-row-main:hover { background: var(--surface-hover); }
+.logs-row-main.has-detail { cursor: pointer; }
+.logs-row.is-open .logs-row-main { background: var(--surface-sunken); }
+.logs-row.is-open .logs-toggle svg { transform: rotate(90deg); }
+.logs-toggle { width: 28px; height: 28px; margin: -2px -4px 0 0; }
+.logs-toggle svg { width: 16px; height: 16px; transition: transform var(--dur-fast) var(--ease); }
+
+.logs-time {
+  flex: none; width: 100px; display: flex; flex-direction: column;
+  font-family: var(--font-mono); font-size: var(--text-caption);
+  line-height: var(--lh-caption); color: var(--ink-3);
+}
+.logs-clock { color: var(--ink-2); font-weight: 600; }
+
+.logs-level-badge {
+  flex: none; margin-top: 1px; min-width: 52px; justify-content: center;
+  font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.04em;
+}
+.logs-badge-error { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+.logs-badge-warn { background: var(--hold-soft); color: var(--hold); border-color: transparent; }
+.logs-badge-info { background: var(--surface-sunken); color: var(--ink-2); }
+.logs-badge-debug { background: transparent; color: var(--ink-3); border-color: var(--hairline); }
+
+.logs-source-name {
+  flex: 0 1 88px; min-width: 0; margin-top: 2px;
+  font-family: var(--font-mono); font-size: var(--text-caption);
+  color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.logs-message {
+  flex: 1; min-width: 0; margin-top: 1px;
+  font-size: var(--text-callout); line-height: var(--lh-callout);
+  overflow-wrap: anywhere;
+}
+.logs-level-error .logs-message { font-weight: 600; }
+
+.logs-detail {
+  margin: 0 var(--sp-3) var(--sp-3) 115px;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-sunken); border: 1px solid var(--hairline);
+  border-radius: var(--r-field);
+  font-family: var(--font-mono); font-size: var(--text-caption);
+  line-height: var(--lh-caption); color: var(--ink-2);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 240px; overflow-y: auto; user-select: text;
+}
+.logs-detail[hidden] { display: none; }
+
+/* Nav badge (mountLogsNavBadge): sits inside a tab/nav button. */
+.logs-nav-badge {
+  margin-left: auto; pointer-events: none;
+  background: var(--danger-soft); color: var(--danger); border-color: transparent;
+}
+.logs-nav-badge[hidden] { display: none; }
+
+/* Narrow surfaces (760px settings window: ~552px content column).
+   Time collapses to the clock only; the date stays in the tooltip and
+   in Copy all / Export. Source shrinks before the message does. */
+@media (max-width: 640px) {
+  .logs-time { width: 64px; }
+  .logs-date { display: none; }
+  .logs-source-name { flex-basis: 72px; }
+  .logs-detail { margin-left: var(--sp-3); }
+  .logs-card { max-height: calc(100vh - 320px); }
+}

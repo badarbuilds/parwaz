@@ -21,8 +21,8 @@ use freefall_windows::brain as brain_spawn;
 
 use crate::fastpath::{self, FastAction, FastPathExecutor};
 use crate::{
-    ConfirmMode, ConsentKind, GuiCommand, LogLevel, PARWAZ_CLIENT_NAME, PARWAZ_PLATFORM,
-    SessionEvent, SessionState, TaskSource,
+    ConfirmMode, ConsentKind, GuiCommand, LogLevel, LogSource, PARWAZ_CLIENT_NAME, PARWAZ_PLATFORM,
+    SessionEvent, SessionState, TaskSource, log_line,
 };
 
 /// Settings the shell pushes in (Lane J). `env` holds key env vars
@@ -183,6 +183,12 @@ struct Engine {
     buffered: VecDeque<GuiCommand>,
     brain: Option<BrainHandle>,
     brain_dirty: bool,
+    /// cmd_id -> command verb (kind only, never the line: it can
+    /// carry typed text), so results log kind + result.
+    command_kinds: std::collections::HashMap<String, String>,
+    /// Brain `note:` lines already forwarded, so re-polling the
+    /// spawner's captured output never repeats one.
+    brain_notes_forwarded: usize,
     consent_seq: u64,
     shutdown_requested: bool,
     #[cfg(windows)]
@@ -209,6 +215,8 @@ pub fn run(
         buffered: VecDeque::new(),
         brain: None,
         brain_dirty: true,
+        command_kinds: std::collections::HashMap::new(),
+        brain_notes_forwarded: 0,
         consent_seq: 0,
         shutdown_requested: false,
         #[cfg(windows)]
@@ -219,7 +227,17 @@ pub fn run(
     engine.emit(SessionEvent::Status {
         state: SessionState::Idle,
     });
+    engine.log(LogSource::Session, LogLevel::Info, "session started");
     engine.main_loop();
+    if engine.brain.as_ref().is_some_and(|b| b.started.is_some()) {
+        // Dropping the handle stops it; StartedBrain exposes no
+        // exit code on a clean stop, so none is claimed here.
+        engine.log(
+            LogSource::Brain,
+            LogLevel::Info,
+            "brain stopping (session shutdown)",
+        );
+    }
     // Dropping the brain handle stops a brain we started.
     engine.brain = None;
     engine.emit(SessionEvent::Status {
@@ -231,11 +249,35 @@ impl Engine {
     fn emit(&mut self, ev: SessionEvent) {
         (self.sink)(ev);
     }
-    fn log(&mut self, level: LogLevel, message: impl Into<String>) {
-        self.emit(SessionEvent::LogLine {
-            level,
-            message: message.into(),
-        });
+    /// One host-log line (see the crate logging contract). The
+    /// message is sanitized by `log_line`; callers still log
+    /// kinds/results/ids only — no task text, summaries, or keys.
+    fn log(&mut self, source: LogSource, level: LogLevel, message: impl Into<String>) {
+        self.emit(log_line(level, source, message));
+    }
+
+    fn task_done(&mut self, task_id: String, summary: String) {
+        self.log(
+            LogSource::Session,
+            LogLevel::Info,
+            format!("task finished id={task_id} result=done"),
+        );
+        self.emit(SessionEvent::TaskDone { task_id, summary });
+    }
+
+    /// `result` is a short machine tag for the log (stopped,
+    /// timeout, brain_error, …); the human `reason` goes only to
+    /// the UI event, never the log (it can quote provider text).
+    fn task_failed(&mut self, task_id: Option<String>, reason: String, result: &str) {
+        self.log(
+            LogSource::Session,
+            LogLevel::Warn,
+            format!(
+                "task failed id={} result={result}",
+                task_id.as_deref().unwrap_or("none")
+            ),
+        );
+        self.emit(SessionEvent::TaskFailed { task_id, reason });
     }
 
     fn next_cmd(&mut self) -> Option<GuiCommand> {
@@ -273,11 +315,19 @@ impl Engine {
                     });
                 }
                 GuiCommand::SetMode { mode } => {
-                    self.log(LogLevel::Info, format!("mode set to {}", mode.as_str()));
+                    self.log(
+                        LogSource::Session,
+                        LogLevel::Info,
+                        format!("mode set to {}", mode.as_str()),
+                    );
                 }
                 GuiCommand::SettingsSnapshot(snapshot) => self.apply_settings(snapshot),
                 GuiCommand::ConsentAnswer { .. } | GuiCommand::ConfirmationAnswer { .. } => {
-                    self.log(LogLevel::Warn, "stray consent/confirmation answer ignored");
+                    self.log(
+                        LogSource::Consent,
+                        LogLevel::Warn,
+                        "stray consent/confirmation answer ignored",
+                    );
                 }
                 GuiCommand::Shutdown => break,
             }
@@ -288,10 +338,22 @@ impl Engine {
         if snapshot.brain_relevant_change(&self.settings) {
             self.brain_dirty = true;
             self.log(
+                LogSource::Session,
                 LogLevel::Info,
                 "settings changed: brain will restart before the next task",
             );
         }
+        // Provider vendor only — never the env keys/values.
+        self.log(
+            LogSource::Provider,
+            LogLevel::Info,
+            format!(
+                "settings applied provider={} confirm={:?} fast_path={}",
+                spec_vendor(snapshot.provider_spec.as_deref()),
+                snapshot.confirm_mode,
+                snapshot.fast_path_enabled
+            ),
+        );
         self.settings = snapshot;
     }
 
@@ -302,6 +364,14 @@ impl Engine {
     fn ask_consent(&mut self, kind: ConsentKind, summary: String) -> bool {
         self.consent_seq += 1;
         let request_id = format!("consent-{}", self.consent_seq);
+        self.log(
+            LogSource::Consent,
+            LogLevel::Info,
+            format!(
+                "consent requested kind={} request={request_id}",
+                consent_kind_str(kind)
+            ),
+        );
         self.emit(SessionEvent::ConsentRequest {
             request_id: request_id.clone(),
             kind,
@@ -310,12 +380,30 @@ impl Engine {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if Instant::now() >= deadline {
-                self.log(LogLevel::Warn, "consent timed out: refused");
+                self.log(
+                    LogSource::Consent,
+                    LogLevel::Warn,
+                    format!(
+                        "consent decision kind={} accepted=false reason=timeout",
+                        consent_kind_str(kind)
+                    ),
+                );
                 return false;
             }
-            if let Ok(rx) = self.consent_rx.lock() {
+            let consent_rx = self.consent_rx.clone();
+            if let Ok(rx) = consent_rx.lock() {
                 match rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok((id, accepted)) if id == request_id => return accepted,
+                    Ok((id, accepted)) if id == request_id => {
+                        self.log(
+                            LogSource::Consent,
+                            LogLevel::Info,
+                            format!(
+                                "consent decision kind={} accepted={accepted}",
+                                consent_kind_str(kind)
+                            ),
+                        );
+                        return accepted;
+                    }
                     Ok(_) => continue,
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return false,
@@ -334,7 +422,14 @@ impl Engine {
                 }
             }
             if cancel {
-                self.log(LogLevel::Info, "consent cancelled by stop");
+                self.log(
+                    LogSource::Consent,
+                    LogLevel::Info,
+                    format!(
+                        "consent decision kind={} accepted=false reason=cancelled",
+                        consent_kind_str(kind)
+                    ),
+                );
                 return false;
             }
         }
@@ -371,13 +466,20 @@ impl Engine {
                 }
             }
         };
-        if let Some(started) = &handle.started {
-            for note in started.notes() {
-                self.log(LogLevel::Info, format!("brain: {note}"));
-            }
-        }
+        let own_brain = handle.started.is_some();
         self.brain = Some(handle);
         self.brain_dirty = false;
+        self.brain_notes_forwarded = 0;
+        self.log(
+            LogSource::Brain,
+            LogLevel::Info,
+            if own_brain {
+                "brain spawned and listening"
+            } else {
+                "brain reused (not started by this session)"
+            },
+        );
+        self.forward_brain_notes();
         Ok(())
     }
 
@@ -388,7 +490,7 @@ impl Engine {
         let addr = match owner::place(asked, &|a| owner::listener(a, Duration::from_secs(1)))? {
             owner::Place::Start { addr, moved } => {
                 if let Some(note) = moved {
-                    self.log(LogLevel::Warn, note);
+                    self.log(LogSource::Brain, LogLevel::Warn, note);
                 }
                 addr
             }
@@ -398,6 +500,7 @@ impl Engine {
                 // and say so; the owner-proof gate still applies if
                 // that brain demands one (start() will fail honestly).
                 self.log(
+                    LogSource::Brain,
                     LogLevel::Warn,
                     "another brain is already running; using it unverified, settings env not injected",
                 );
@@ -427,6 +530,44 @@ impl Engine {
         )
     }
 
+    /// Forward new brain `note:` lines (the only captured brain
+    /// output `StartedBrain` exposes today) as brain-source log
+    /// lines. Structured `LEVEL source message` stderr lines need
+    /// a drain API in crates/windows; see the crate docs.
+    fn forward_brain_notes(&mut self) {
+        let notes = match self.brain.as_ref().and_then(|b| b.started.as_ref()) {
+            Some(started) => started.notes(),
+            None => return,
+        };
+        for note in notes.iter().skip(self.brain_notes_forwarded) {
+            self.log(LogSource::Brain, LogLevel::Info, note.clone());
+        }
+        self.brain_notes_forwarded = notes.len();
+    }
+
+    /// If our brain exited on its own, log its exit code (never its
+    /// printed output, which can quote provider text) and mark it
+    /// for respawn. Returns true when it had exited.
+    fn check_brain_exited(&mut self) -> bool {
+        let exited = match self.brain.as_mut().and_then(|b| b.started.as_mut()) {
+            Some(started) => started.exited(),
+            None => None,
+        };
+        match exited {
+            Some(summary) => {
+                self.log(
+                    LogSource::Brain,
+                    LogLevel::Error,
+                    format!("brain exited {}", exit_code_tag(&summary)),
+                );
+                self.brain = None;
+                self.brain_dirty = true;
+                true
+            }
+            None => false,
+        }
+    }
+
     // ---- task ----------------------------------------------------
 
     fn run_task(
@@ -438,6 +579,16 @@ impl Engine {
         source: TaskSource,
         target_app: Option<String>,
     ) {
+        self.log(
+            LogSource::Session,
+            LogLevel::Info,
+            format!(
+                "task started id={task_id} mode={} input={}",
+                mode.as_str(),
+                task_source_str(source)
+            ),
+        );
+        self.command_kinds.clear();
         self.emit(SessionEvent::Status {
             state: SessionState::Starting,
         });
@@ -455,10 +606,12 @@ impl Engine {
                         mode.as_str()
                     ),
                 });
-                self.emit(SessionEvent::TaskDone {
-                    task_id,
-                    summary: "planned only".into(),
-                });
+                self.log(
+                    LogSource::FastPath,
+                    LogLevel::Info,
+                    format!("fastpath command kind={} result=planned", action.kind()),
+                );
+                self.task_done(task_id, "planned only".into());
                 self.emit(SessionEvent::Status {
                     state: SessionState::Idle,
                 });
@@ -474,7 +627,6 @@ impl Engine {
                 // Executor failed: fall through to brain planning.
             }
         }
-        let _ = source; // transcript already text; source is for history/UI
         if mode == Mode::Background && target_app.is_none() {
             self.fail(&task_id, "Background mode needs a target app first");
             return;
@@ -493,6 +645,11 @@ impl Engine {
             }
         }
         if let Err(e) = self.ensure_brain() {
+            self.log(
+                LogSource::Brain,
+                LogLevel::Error,
+                format!("brain spawn failed {}", exit_code_tag(&e)),
+            );
             self.fail(&task_id, &format!("brain did not start: {e}"));
             return;
         }
@@ -539,10 +696,7 @@ impl Engine {
     }
 
     fn fail(&mut self, task_id: &str, reason: &str) {
-        self.emit(SessionEvent::TaskFailed {
-            task_id: Some(task_id.to_string()),
-            reason: reason.to_string(),
-        });
+        self.task_failed(Some(task_id.to_string()), reason.to_string(), "failed");
         self.emit(SessionEvent::Status {
             state: SessionState::Idle,
         });
@@ -562,6 +716,11 @@ impl Engine {
         let executor = self.cfg.fast_path.as_mut().expect("checked by caller");
         match executor(action) {
             Ok(outcome) => {
+                self.log(
+                    LogSource::FastPath,
+                    LogLevel::Info,
+                    format!("fastpath command kind={} result=ok", action.kind()),
+                );
                 if outcome.target_point.is_some() || outcome.target_label.is_some() {
                     self.emit(SessionEvent::BuddyTarget {
                         label: outcome
@@ -571,16 +730,20 @@ impl Engine {
                         point: outcome.target_point,
                     });
                 }
-                self.emit(SessionEvent::TaskDone {
-                    task_id: task_id.to_string(),
-                    summary: outcome.summary,
-                });
+                self.task_done(task_id.to_string(), outcome.summary);
                 true
             }
             Err(e) => {
+                // Error text can name the app the user asked for;
+                // the log keeps kind + result only.
+                let _ = &e;
                 self.log(
+                    LogSource::FastPath,
                     LogLevel::Warn,
-                    format!("fast path failed ({e}); asking the brain instead"),
+                    format!(
+                        "fastpath command kind={} result=failed; asking the brain instead",
+                        action.kind()
+                    ),
                 );
                 false
             }
@@ -594,6 +757,7 @@ impl Engine {
     ) -> Result<(Backends, CaptureScope), String> {
         if self.cfg.use_fake_backends {
             self.log(
+                LogSource::Session,
                 LogLevel::Warn,
                 "fake backends: fixture screen, nothing real is captured or clicked",
             );
@@ -646,7 +810,12 @@ impl Engine {
                         self.monitor = Some(std::rc::Rc::new(std::cell::RefCell::new(m)));
                     }
                     Err(e) => {
-                        self.log(LogLevel::Error, format!("user-input monitor failed: {e}"));
+                        let _ = &e;
+                        self.log(
+                            LogSource::Session,
+                            LogLevel::Error,
+                            "user-input monitor failed to start",
+                        );
                         return;
                     }
                 }
@@ -679,11 +848,32 @@ impl Engine {
         });
         if !verified {
             self.log(
+                LogSource::Brain,
                 LogLevel::Warn,
                 "brain not verified: this launch did not start it",
             );
         }
+        // Provider/STT names + models only, never keys.
         self.log(
+            LogSource::Provider,
+            LogLevel::Info,
+            format!(
+                "brain session ready provider={} model={} verified={verified}",
+                spec_vendor(created.provider.as_deref()),
+                spec_model(created.provider.as_deref())
+            ),
+        );
+        self.log(
+            LogSource::Voice,
+            LogLevel::Info,
+            format!(
+                "stt provider={} model={}",
+                spec_vendor(created.stt.as_deref()),
+                spec_model(created.stt.as_deref())
+            ),
+        );
+        self.log(
+            LogSource::Provider,
             LogLevel::Info,
             disclosure::line(&created, &disclosure::env_base_url),
         );
@@ -703,7 +893,11 @@ impl Engine {
         }
         match client.capture_once() {
             Ok(true) => {}
-            Ok(false) => self.log(LogLevel::Warn, "first capture sent no frame"),
+            Ok(false) => self.log(
+                LogSource::Session,
+                LogLevel::Warn,
+                "first capture sent no frame",
+            ),
             Err(e) => {
                 self.fail(task_id, &format!("capture failed: {e}"));
                 return;
@@ -742,7 +936,7 @@ impl Engine {
         match gate.check(recipients, &mut |line| lines.push(line)) {
             Ok(()) => {
                 for line in lines {
-                    self.log(LogLevel::Info, line);
+                    self.log(LogSource::Consent, LogLevel::Info, line);
                 }
                 Ok(())
             }
@@ -762,7 +956,7 @@ impl Engine {
                 let mut lines: Vec<String> = Vec::new();
                 let result = gate.check(recipients, &mut |line| lines.push(line));
                 for line in lines {
-                    self.log(LogLevel::Info, line);
+                    self.log(LogSource::Consent, LogLevel::Info, line);
                 }
                 result
             }
@@ -771,27 +965,44 @@ impl Engine {
 
     fn drain_client_log<T: Transport>(&mut self, client: &mut Client<T>) {
         for line in client.log.drain(..) {
-            self.log(LogLevel::Info, line);
+            // Core's confirm lines embed the card summary (which can
+            // quote typed text) and its brain-error line duplicates
+            // handle_brain_event's structured one: keep both out.
+            if line.starts_with("confirm pending:") {
+                self.log(LogSource::Consent, LogLevel::Info, "confirmation pending");
+            } else if line.starts_with("confirm ") {
+                self.log(LogSource::Consent, LogLevel::Info, "confirmation decided");
+            } else if line.starts_with("brain error ") {
+                continue;
+            } else {
+                self.log(LogSource::Session, LogLevel::Info, line);
+            }
         }
         client.said.clear();
         client.labels.clear();
         for result in client.results.drain(..) {
-            if result.ok {
-                self.log(LogLevel::Info, format!("command {} ok", result.cmd_id));
-            } else {
-                self.log(
-                    LogLevel::Warn,
-                    format!(
-                        "command {} failed: {}",
-                        result.cmd_id,
-                        result.error.as_deref().unwrap_or("unknown")
-                    ),
-                );
-            }
+            let kind = self
+                .command_kinds
+                .remove(&result.cmd_id)
+                .unwrap_or_else(|| "command".into());
+            // Kind + result only: result.error can name windows/apps.
+            self.log(
+                LogSource::Session,
+                if result.ok {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Warn
+                },
+                format!(
+                    "command kind={kind} result={}",
+                    if result.ok { "ok" } else { "failed" }
+                ),
+            );
         }
         for hint in client.refusal_hints() {
-            self.log(LogLevel::Warn, hint);
+            self.log(LogSource::Session, LogLevel::Warn, hint);
         }
+        self.forward_brain_notes();
     }
 
     fn pump_task<T: Transport>(&mut self, client: &mut Client<T>, task_id: &str) {
@@ -806,36 +1017,40 @@ impl Engine {
                             state: SessionState::Stopping,
                         });
                         stop_client(client);
-                        self.emit(SessionEvent::TaskFailed {
-                            task_id: Some(task_id.to_string()),
-                            reason: "Stopped by you".into(),
-                        });
+                        self.task_failed(
+                            Some(task_id.to_string()),
+                            "Stopped by you".into(),
+                            "stopped",
+                        );
                         return;
                     }
                     GuiCommand::Shutdown => {
                         self.shutdown_requested = true;
                         stop_client(client);
-                        self.emit(SessionEvent::TaskFailed {
-                            task_id: Some(task_id.to_string()),
-                            reason: "Stopped: Parwaz is closing".into(),
-                        });
+                        self.task_failed(
+                            Some(task_id.to_string()),
+                            "Stopped: Parwaz is closing".into(),
+                            "stopped",
+                        );
                         return;
                     }
                     GuiCommand::SettingsSnapshot(snapshot) => self.apply_settings(snapshot),
                     GuiCommand::StartTask { task_id: other, .. } => {
-                        self.emit(SessionEvent::TaskFailed {
-                            task_id: Some(other),
-                            reason: "another task is already running".into(),
-                        });
+                        self.task_failed(
+                            Some(other),
+                            "another task is already running".into(),
+                            "busy",
+                        );
                     }
                     GuiCommand::SetMode { mode } => {
                         self.log(
+                            LogSource::Session,
                             LogLevel::Info,
                             format!("mode set to {} (applies to the next task)", mode.as_str()),
                         );
                     }
                     GuiCommand::ConsentAnswer { .. } | GuiCommand::ConfirmationAnswer { .. } => {
-                        self.log(LogLevel::Warn, "stray answer ignored");
+                        self.log(LogSource::Consent, LogLevel::Warn, "stray answer ignored");
                     }
                 }
             }
@@ -849,41 +1064,64 @@ impl Engine {
             };
             for (confirm_id, approved) in answers {
                 match client.reply_confirm(&confirm_id, approved) {
-                    Ok(true) => self.log(LogLevel::Info, "confirmation approved on the card"),
-                    Ok(false) if approved => self.log(
-                        LogLevel::Warn,
-                        "approval arrived after the countdown; the action was denied",
+                    Ok(true) => self.log(
+                        LogSource::Consent,
+                        LogLevel::Info,
+                        format!("confirmation decision confirm={confirm_id} approved=true"),
                     ),
-                    Ok(false) => self.log(LogLevel::Info, "confirmation denied on the card"),
-                    Err(_) => self.log(LogLevel::Warn, "stale confirmation answer ignored"),
+                    Ok(false) if approved => self.log(
+                        LogSource::Consent,
+                        LogLevel::Warn,
+                        format!(
+                            "confirmation decision confirm={confirm_id} approved=false reason=late"
+                        ),
+                    ),
+                    Ok(false) => self.log(
+                        LogSource::Consent,
+                        LogLevel::Info,
+                        format!("confirmation decision confirm={confirm_id} approved=false"),
+                    ),
+                    Err(_) => self.log(
+                        LogSource::Consent,
+                        LogLevel::Warn,
+                        "stale confirmation answer ignored",
+                    ),
                 }
             }
 
             if Instant::now() >= deadline {
                 stop_client(client);
-                self.emit(SessionEvent::TaskFailed {
-                    task_id: Some(task_id.to_string()),
-                    reason: format!(
+                self.task_failed(
+                    Some(task_id.to_string()),
+                    format!(
                         "task timed out after {} s and was stopped",
                         self.cfg.task_timeout.as_secs()
                     ),
-                });
+                    "timeout",
+                );
+                return;
+            }
+            if self.check_brain_exited() {
+                stop_client(client);
+                self.task_failed(
+                    Some(task_id.to_string()),
+                    "the brain exited during the task".into(),
+                    "brain_exited",
+                );
                 return;
             }
             match client.poll_user() {
                 Ok(_) if client.stopped() => {
-                    self.emit(SessionEvent::TaskFailed {
-                        task_id: Some(task_id.to_string()),
-                        reason: "Stopped by you (Esc twice)".into(),
-                    });
+                    self.task_failed(
+                        Some(task_id.to_string()),
+                        "Stopped by you (Esc twice)".into(),
+                        "stopped",
+                    );
                     return;
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    self.emit(SessionEvent::TaskFailed {
-                        task_id: Some(task_id.to_string()),
-                        reason: e,
-                    });
+                    self.task_failed(Some(task_id.to_string()), e, "failed");
                     return;
                 }
             }
@@ -895,25 +1133,24 @@ impl Engine {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    self.emit(SessionEvent::TaskFailed {
-                        task_id: Some(task_id.to_string()),
-                        reason: e,
-                    });
+                    self.task_failed(Some(task_id.to_string()), e, "failed");
                     return;
                 }
             }
             if client.stopped() {
-                self.emit(SessionEvent::TaskFailed {
-                    task_id: Some(task_id.to_string()),
-                    reason: "Stopped by you (Esc twice)".into(),
-                });
+                self.task_failed(
+                    Some(task_id.to_string()),
+                    "Stopped by you (Esc twice)".into(),
+                    "stopped",
+                );
                 return;
             }
             self.drain_client_log(client);
             if last_frame.elapsed() >= Duration::from_secs(1) {
                 last_frame = Instant::now();
                 if let Err(e) = client.capture_once() {
-                    self.log(LogLevel::Warn, format!("capture failed: {e}"));
+                    let _ = &e;
+                    self.log(LogSource::Session, LogLevel::Warn, "capture failed");
                 }
             }
         }
@@ -930,12 +1167,13 @@ impl Engine {
             BrainEvent::Commands(commands) => {
                 for cmd in &commands.cmds {
                     // Verb only: command lines can carry typed text.
-                    let verb = cmd
-                        .line
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("command")
-                        .to_string();
+                    let verb = command_kind(&cmd.line);
+                    self.command_kinds.insert(cmd.cmd_id.clone(), verb.clone());
+                    self.log(
+                        LogSource::Brain,
+                        LogLevel::Debug,
+                        format!("command received kind={verb}"),
+                    );
                     self.emit(SessionEvent::Step {
                         task_id: task_id.to_string(),
                         text: verb.clone(),
@@ -953,6 +1191,14 @@ impl Engine {
                 // (Deny/Approve); either way the card mirrors it and
                 // an Ask answer returns via reply_confirm.
                 let countdown_s = request.countdown_s.ceil().max(1.0) as u32;
+                self.log(
+                    LogSource::Consent,
+                    LogLevel::Info,
+                    format!(
+                        "confirmation requested confirm={} countdown_s={countdown_s}",
+                        request.confirm_id
+                    ),
+                );
                 self.emit(SessionEvent::ConfirmationRequest {
                     confirm_id: request.confirm_id,
                     summary: request.summary,
@@ -961,24 +1207,27 @@ impl Engine {
             }
             BrainEvent::TaskUpdated(update) => match update.state.as_str() {
                 "done" => {
-                    self.emit(SessionEvent::TaskDone {
-                        task_id: task_id.to_string(),
-                        summary: if update.title.is_empty() {
+                    self.task_done(
+                        task_id.to_string(),
+                        if update.title.is_empty() {
                             "done".into()
                         } else {
                             update.title
                         },
-                    });
+                    );
                     return true;
                 }
                 "stopped" => {
-                    self.emit(SessionEvent::TaskFailed {
-                        task_id: Some(task_id.to_string()),
-                        reason: "task stopped".into(),
-                    });
+                    self.task_failed(Some(task_id.to_string()), "task stopped".into(), "stopped");
                     return true;
                 }
                 state => {
+                    // State only in the log; the title is UI text.
+                    self.log(
+                        LogSource::Brain,
+                        LogLevel::Debug,
+                        format!("task state={}", safe_token(state)),
+                    );
                     self.emit(SessionEvent::Step {
                         task_id: task_id.to_string(),
                         text: format!("{state}: {}", update.title),
@@ -986,24 +1235,107 @@ impl Engine {
                 }
             },
             BrainEvent::Error(error) => {
+                // Code + sanitized message: provider failures ride
+                // this path with provider/model/status in the text
+                // (brain failure_message); log_line scrubs secrets.
+                let source = if error.code == "missing_key" {
+                    LogSource::Provider
+                } else {
+                    LogSource::Brain
+                };
+                self.log(
+                    source,
+                    LogLevel::Error,
+                    format!(
+                        "brain error code={} {}",
+                        safe_token(&error.code),
+                        error.message
+                    ),
+                );
                 if matches!(error.code.as_str(), "missing_key" | "dry_run_only") {
-                    self.emit(SessionEvent::TaskFailed {
-                        task_id: Some(task_id.to_string()),
-                        reason: error.message,
-                    });
+                    self.task_failed(Some(task_id.to_string()), error.message, "brain_error");
                     return true;
                 }
-                self.log(
-                    LogLevel::Error,
-                    format!("brain error {}: {}", error.code, error.message),
-                );
             }
             BrainEvent::SessionCreated(_) | BrainEvent::AxQuery(_) => {}
             BrainEvent::Other(kind) => {
-                self.log(LogLevel::Info, format!("brain event: {kind}"));
+                self.log(
+                    LogSource::Brain,
+                    LogLevel::Debug,
+                    format!("brain event kind={}", safe_token(&kind)),
+                );
             }
         }
         false
+    }
+}
+
+fn consent_kind_str(kind: ConsentKind) -> &'static str {
+    match kind {
+        ConsentKind::RecipientDisclosure => "recipient_disclosure",
+        ConsentKind::Drive => "drive",
+    }
+}
+
+fn task_source_str(source: TaskSource) -> &'static str {
+    match source {
+        TaskSource::Typed => "typed",
+        TaskSource::Voice => "voice",
+        TaskSource::FastPath => "fastpath",
+    }
+}
+
+/// A token safe to put in a log field: `[A-Za-z0-9._:/-]` only,
+/// capped; anything else becomes "unknown" (never echo raw text
+/// that could be a key or user content into a field).
+fn safe_token(value: &str) -> String {
+    let value = value.trim();
+    if !value.is_empty()
+        && value.len() <= 80
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    {
+        value.to_string()
+    } else {
+        "unknown".into()
+    }
+}
+
+/// Vendor part of a `vendor:model` spec ("none" when unset).
+fn spec_vendor(spec: Option<&str>) -> String {
+    match spec {
+        Some(spec) if !spec.trim().is_empty() => safe_token(spec.split(':').next().unwrap_or(spec)),
+        _ => "none".into(),
+    }
+}
+
+/// Model part of a `vendor:model` spec (may itself contain ':').
+fn spec_model(spec: Option<&str>) -> String {
+    match spec.and_then(|s| s.split_once(':')) {
+        Some((_, model)) if !model.trim().is_empty() => safe_token(model),
+        _ => "none".into(),
+    }
+}
+
+/// Command verb only — the rest of the line can carry typed text.
+fn command_kind(line: &str) -> String {
+    safe_token(line.split_whitespace().next().unwrap_or("command"))
+}
+
+/// `exit_code=N` / `exit_code=signal` / `exit_code=unknown` pulled
+/// from a StartedBrain summary, without its printed brain output.
+fn exit_code_tag(summary: &str) -> String {
+    if let Some(rest) = summary.split("exit code ").nth(1) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return format!("exit_code={digits}");
+        }
+    }
+    if summary.contains("stopped by a signal") {
+        "exit_code=signal".into()
+    } else {
+        "exit_code=unknown".into()
     }
 }
 
@@ -1082,6 +1414,8 @@ mod tests {
             buffered: VecDeque::new(),
             brain: None,
             brain_dirty: true,
+            command_kinds: std::collections::HashMap::new(),
+            brain_notes_forwarded: 0,
             consent_seq: 0,
             shutdown_requested: false,
             #[cfg(windows)]
@@ -1410,6 +1744,172 @@ mod tests {
                 .any(|e| matches!(e, SessionEvent::TaskDone { .. }))
         );
     }
+    fn log_lines(events: &[SessionEvent]) -> Vec<(LogLevel, LogSource, String)> {
+        events
+            .iter()
+            .filter_map(|e| e.log_parts().map(|(l, src, m)| (l, src, m.to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn log_helpers_keep_only_safe_fields() {
+        assert_eq!(spec_vendor(Some("gemini:gemini-3.5-flash-lite")), "gemini");
+        assert_eq!(
+            spec_model(Some("gemini:gemini-3.5-flash-lite")),
+            "gemini-3.5-flash-lite"
+        );
+        assert_eq!(spec_vendor(Some("ollama:qwen2.5vl:7b")), "ollama");
+        assert_eq!(spec_model(Some("ollama:qwen2.5vl:7b")), "qwen2.5vl:7b");
+        assert_eq!(spec_vendor(None), "none");
+        assert_eq!(spec_model(Some("off")), "none");
+        // A spec smuggling a key or spaces never reaches the log.
+        assert_eq!(spec_vendor(Some("gemini api_key=abc")), "unknown");
+        assert_eq!(command_kind("type my secret diary entry"), "type");
+        assert_eq!(command_kind(""), "command");
+        assert_eq!(
+            exit_code_tag(
+                "the brain exited (exit code 3) before it listened. Its output:\nbrain: secret"
+            ),
+            "exit_code=3"
+        );
+        assert_eq!(
+            exit_code_tag("the brain exited (stopped by a signal)"),
+            "exit_code=signal"
+        );
+        assert_eq!(
+            exit_code_tag("cannot start the bundled brain"),
+            "exit_code=unknown"
+        );
+    }
+
+    #[test]
+    fn task_logs_carry_source_kind_and_result_without_task_text() {
+        let (sink, events) = collect();
+        let (mut engine, _cmd_tx, _consent_tx, _confirm_tx) = fake_engine(sink);
+        let dir = std::env::temp_dir().join(format!("parwaz-consent-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let consent_path = dir.join("consent.json");
+        std::fs::write(&consent_path, r#"{"accepted":["Google"]}"#).unwrap();
+        engine.cfg.consent_path = Some(consent_path);
+
+        let (client_end, brain_end) = mem_pair();
+        let brain = fake_brain(
+            brain_end,
+            vec![
+                r#"{"type":"computer.commands","session":"s1","ts":0,"data":{"cmds":[{"cmd_id":"c1","line":"click 10 20"}]}}"#,
+                r#"{"type":"task.updated","session":"s1","ts":0,"data":{"task_id":1,"state":"done","title":"Opened Chrome"}}"#,
+            ],
+        );
+        let (backends, _handles) = fakes::backends(None);
+        let mut cfg = ClientConfig::new(PARWAZ_CLIENT_NAME);
+        cfg.platform = Some(PARWAZ_PLATFORM.into());
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        let mut client = Client::new(cfg, client_end, backends);
+        engine.drive_client(&mut client, "t-log", "open my secret diary please");
+        drop(client);
+        let _ = brain.join().unwrap();
+        let events = events.lock().unwrap();
+        let logs = log_lines(&events);
+        let has = |level: LogLevel, source: LogSource, needle: &str| {
+            logs.iter()
+                .any(|(l, src, m)| *l == level && *src == source && m.contains(needle))
+        };
+        assert!(
+            has(LogLevel::Info, LogSource::Provider, "provider=gemini"),
+            "{logs:?}"
+        );
+        assert!(
+            has(
+                LogLevel::Info,
+                LogSource::Provider,
+                "model=gemini-3.5-flash-lite"
+            ),
+            "{logs:?}"
+        );
+        assert!(
+            has(LogLevel::Info, LogSource::Voice, "stt provider=off"),
+            "{logs:?}"
+        );
+        assert!(
+            has(
+                LogLevel::Debug,
+                LogSource::Brain,
+                "command received kind=click"
+            ),
+            "{logs:?}"
+        );
+        assert!(
+            logs.iter().any(|(_, src, m)| *src == LogSource::Session
+                && m.starts_with("command kind=click result=")),
+            "{logs:?}"
+        );
+        assert!(
+            has(
+                LogLevel::Info,
+                LogSource::Session,
+                "task finished id=t-log result=done"
+            ),
+            "{logs:?}"
+        );
+        // No task text, typed text, or summary in any log line.
+        for (_, _, message) in &logs {
+            assert!(!message.contains("secret diary"), "{message}");
+            assert!(!message.contains("Opened Chrome"), "{message}");
+        }
+    }
+
+    #[test]
+    fn fastpath_logs_kind_and_result_without_the_query() {
+        let mut cfg = SessionConfig::new(PathBuf::from("parwaz.exe"));
+        cfg.use_fake_backends = true;
+        cfg.fast_path = Some(Box::new(|_action: &FastAction| {
+            Ok(crate::FastOutcome::simple("done"))
+        }));
+        let handle = SessionHandle::spawn_channel(cfg);
+        let _ = handle.recv_event_timeout(Duration::from_secs(5)); // Idle
+        handle
+            .send(GuiCommand::StartTask {
+                task_id: "f1".into(),
+                text: "search my private query".into(),
+                mode: Mode::Drive,
+                drive_consent: true,
+                source: TaskSource::Voice,
+                target_app: None,
+            })
+            .unwrap();
+        let mut logs = Vec::new();
+        for _ in 0..12 {
+            match handle.recv_event_timeout(Duration::from_secs(5)) {
+                Some(ev) => {
+                    if let Some((l, src, m)) = ev.log_parts() {
+                        logs.push((l, src, m.to_string()));
+                    }
+                    if matches!(ev, SessionEvent::TaskDone { .. }) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        handle.shutdown();
+        assert!(
+            logs.iter().any(|(_, src, m)| *src == LogSource::Session
+                && m.contains("task started id=f1")
+                && m.contains("input=voice")),
+            "{logs:?}"
+        );
+        assert!(
+            logs.iter().any(|(_, src, m)| *src == LogSource::FastPath
+                && m.contains("kind=search_web")
+                && m.contains("result=ok")),
+            "{logs:?}"
+        );
+        for (_, _, message) in &logs {
+            assert!(!message.contains("private query"), "{message}");
+        }
+    }
+
     #[test]
     fn confirmation_card_answer_reaches_brain_as_reply() {
         let (sink, events) = collect();

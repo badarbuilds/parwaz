@@ -36,6 +36,7 @@ from __future__ import annotations
 
 from typing import AsyncIterator, Callable, Sequence
 
+from .. import hostlog
 from ..config import Config, consented_fallbacks, split_spec
 from .base import Frame, Message, Provider, StreamTiming, ToolSpec, fallover_reason
 
@@ -117,9 +118,16 @@ class FallbackProvider:
             self._next += 1
             try:
                 provider = factory()
-            except Exception:
+            except Exception as build_exc:
+                hostlog.log(
+                    "warn",
+                    "provider",
+                    f"provider fallback unavailable provider={hostlog.split_spec(spec)[0]} "
+                    f"model={hostlog.split_spec(spec)[1]} error={type(build_exc).__name__}",
+                )
                 continue  # unusable fallback (bad spec, missing account ID): skip it
             old = self._active.name
+            hostlog.provider_switch(old, spec, reason)
             self._active = provider
             self.switches.append((old, spec, reason))
             if self.on_switch is not None:
@@ -147,6 +155,7 @@ class FallbackProvider:
             except Exception as exc:
                 reason = None if yielded else fallover_reason(exc)
                 if reason is None or not self._advance(reason):
+                    hostlog.provider_failure(self._active.name, exc)
                     raise
 
 

@@ -42,6 +42,20 @@ pub enum FastAction {
 }
 
 impl FastAction {
+    /// Log-safe action kind: variant only, never the app name,
+    /// query, or URL the user asked for.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            FastAction::OpenApp { .. } => "open_app",
+            FastAction::OpenSite { .. } => "open_site",
+            FastAction::SearchWeb { .. } => "search_web",
+            FastAction::MinimizeApp { .. } => "minimize_app",
+            FastAction::MaximizeApp { .. } => "maximize_app",
+            FastAction::RestoreApp { .. } => "restore_app",
+            FastAction::FocusApp { .. } => "focus_app",
+        }
+    }
+
     /// Short activity line for the buddy/status pill ("Opening Chrome").
     pub fn step_text(&self) -> String {
         match self {

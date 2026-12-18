@@ -23,7 +23,15 @@
 //!   consent_decision/confirm_decision (cards.ts invoke names, same
 //!   handlers), refresh_settings, speak_text/stop_speaking,
 //!   open_external_url, Lane B window/buddy commands.
-//! - Events: ONLY `parwaz://session`, SessionEvent DTO with PascalCase
+//! - Logs (Lane A): commands get_logs {limit?} -> LogEntry[]
+//!   (newest last), clear_logs, export_logs -> string,
+//!   open_log_folder, log_stats -> {error_count, warn_count, total,
+//!   log_dir}, copy_diagnostics -> string, frontend_log {level,
+//!   source, message, detail?}; live event `parwaz://log` carries
+//!   one LogEntry {id, ts_ms, level, source, message, detail}.
+//!   Files rotate under %APPDATA%\Parwaz\logs\; secrets are
+//!   redacted in logging.rs before storage. See that module.
+//! - Events: `parwaz://session`, SessionEvent DTO with PascalCase
 //!   `kind` (Status/LogLine/ConsentRequest/ConfirmationRequest/Say/
 //!   Label/Step/BuddyTarget/BrainReady/TaskDone/TaskFailed) and
 //!   camelCase fields. ConsentRequest/ConfirmationRequest carry the
@@ -32,8 +40,17 @@
 //!   is a ConsentRequest with consentKind "drive" answered via
 //!   confirmation_answer/confirm_decision or consent_answer.
 
+mod logging;
 mod secrets;
 mod settings_bridge;
+
+/// Lane C: route one brain stderr/stdout line into the structured
+/// log (source "brain", redacted + capped). The brain process is
+/// spawned in crates/parwaz-session, so session lines normally
+/// arrive here as SessionEvent::LogLine and are routed in
+/// `on_session_event`; this is the direct route for any brain
+/// output read inside src-tauri.
+pub use logging::log_brain_line;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,7 +94,9 @@ fn dispatch_shown(w: &WebviewWindow) {
 
 fn show(app: &AppHandle, label: &str) {
     if let Some(w) = window(app, label) {
-        let _ = w.show();
+        if let Err(e) = w.show() {
+            logging::warn("window", &format!("could not show window {label}: {e}"));
+        }
         maybe_exclude_from_capture(app, label);
         if label != COMPANION {
             let _ = w.set_focus();
@@ -170,7 +189,11 @@ fn open_settings_tab(app: &AppHandle, tab: Option<&str>) {
     // Deep-link the tab by reloading the settings surface with ?tab=.
     // Whitelisted values only; never interpolate untrusted input into eval.
     if let Some(tab) = tab {
-        if ["model", "voice", "modes", "privacy", "shortcut", "about"].contains(&tab) {
+        if [
+            "general", "buddy", "model", "voice", "modes", "privacy", "shortcut", "logs", "about",
+        ]
+        .contains(&tab)
+        {
             if let Some(w) = window(app, SETTINGS) {
                 let _ = w.eval(&format!(
                     "if (!location.search.includes('tab={tab}')) location.search = '?view=settings&tab={tab}';"
@@ -455,7 +478,7 @@ fn show_window(app: AppHandle, label: String) {
             show(&app, COMPANION);
         }
         MAIN | SETTINGS => show(&app, &label),
-        _ => {}
+        _ => logging::warn("window", &format!("show_window: unknown label {label}")),
     }
 }
 
@@ -497,6 +520,13 @@ fn show_command_bar(app: AppHandle, source: Option<String>) {
 #[tauri::command]
 fn set_buddy_active(app: AppHandle, active: bool, source: Option<String>) {
     let source = source.unwrap_or_else(|| "buddy-click".to_string());
+    logging::debug(
+        "buddy",
+        &format!(
+            "buddy {} via {source}",
+            if active { "activated" } else { "deactivated" }
+        ),
+    );
     let payload = serde_json::json!({ "active": active, "source": source });
     let _ = app.emit(
         if active {
@@ -584,10 +614,176 @@ fn end_companion_drag(app: AppHandle) {
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
+    logging::info("app", "quit requested from UI");
     QUITTING.store(true, Ordering::SeqCst);
     shutdown_session(&app);
     stop_speech_child();
     app.exit(0);
+}
+
+// ===========================================================================
+// Structured logs (Lane A): commands + live event over logging.rs
+//
+// LogEntry DTO fields are snake_case exactly as contracted with the
+// logs UI: {id, ts_ms, level, source, message, detail}. Live event
+// `parwaz://log` emits one DTO per new entry. Files rotate under
+// %APPDATA%\Parwaz\logs\ (see resolve_log_dir); redaction happens
+// in logging.rs before storage, never here.
+// ===========================================================================
+
+#[derive(Clone, serde::Serialize)]
+struct LogEntryDto {
+    id: u64,
+    ts_ms: i64,
+    level: &'static str,
+    source: String,
+    message: String,
+    detail: Option<String>,
+}
+
+impl From<&logging::LogEntry> for LogEntryDto {
+    fn from(entry: &logging::LogEntry) -> LogEntryDto {
+        LogEntryDto {
+            id: entry.id,
+            ts_ms: entry.ts_ms,
+            level: entry.level.as_str(),
+            source: entry.source.clone(),
+            message: entry.message.clone(),
+            detail: entry.detail.clone(),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct LogStatsDto {
+    error_count: usize,
+    warn_count: usize,
+    total: usize,
+    log_dir: String,
+}
+
+/// Log dir: %APPDATA%\Parwaz\logs on Windows (the same Parwaz
+/// folder settings live in, via settings_bridge::parwaz_config_dir
+/// — Tauri's app_data_dir would give %APPDATA%\com.parwaz.app
+/// instead). Falls back to the Tauri app data dir, then temp.
+fn resolve_log_dir(app: Option<&AppHandle>) -> std::path::PathBuf {
+    if let Ok(dir) = settings_bridge::parwaz_config_dir() {
+        return dir.join("logs");
+    }
+    if let Some(app) = app {
+        if let Ok(dir) = app.path().app_data_dir() {
+            return dir.join("logs");
+        }
+    }
+    std::env::temp_dir().join("Parwaz").join("logs")
+}
+
+/// Init before the Tauri builder so startup/panic errors land in
+/// the log; the live-event sink is wired in setup once an
+/// AppHandle exists.
+fn init_logging() {
+    logging::init(Some(resolve_log_dir(None)), env!("CARGO_PKG_VERSION"));
+    logging::install_panic_hook();
+}
+
+fn wire_log_sink(app: &AppHandle) {
+    // Re-resolve with the app handle (app-data fallback) and point
+    // the file writer there; normally the same dir as init_logging.
+    logging::init(
+        Some(resolve_log_dir(Some(app))),
+        &app.package_info().version.to_string(),
+    );
+    let sink_app = app.clone();
+    logging::set_sink(std::sync::Arc::new(move |entry: &logging::LogEntry| {
+        let _ = sink_app.emit("parwaz://log", LogEntryDto::from(entry));
+    }));
+}
+
+/// Newest last; `limit` omitted = whole ring buffer (2000 max).
+#[tauri::command]
+fn get_logs(limit: Option<usize>) -> Vec<LogEntryDto> {
+    logging::get_logs(limit)
+        .iter()
+        .map(LogEntryDto::from)
+        .collect()
+}
+
+/// Clears the ring buffer and the persisted log files.
+#[tauri::command]
+fn clear_logs() {
+    logging::clear_logs();
+}
+
+/// Full redacted log text (persisted files, oldest first).
+#[tauri::command]
+fn export_logs() -> String {
+    logging::export_logs()
+}
+
+#[tauri::command]
+fn open_log_folder() -> Result<(), String> {
+    let dir = logging::ensure_log_dir()?;
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(&dir);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("open");
+        c.arg(&dir);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut command = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&dir);
+        c
+    };
+    // Spawn only: explorer.exe exits 1 even on success.
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "Could not open the log folder.".to_string())
+}
+
+/// Counts are over this session's in-memory ring buffer.
+#[tauri::command]
+fn log_stats() -> LogStatsDto {
+    let stats = logging::log_stats();
+    LogStatsDto {
+        error_count: stats.error_count,
+        warn_count: stats.warn_count,
+        total: stats.total,
+        log_dir: stats.log_dir,
+    }
+}
+
+/// Redacted summary for support reports: version, OS, provider
+/// name only (never a key), counts, recent errors.
+#[tauri::command]
+fn copy_diagnostics() -> String {
+    let provider = settings_bridge::load_settings()
+        .ok()
+        .map(|settings| settings.provider_id);
+    logging::diagnostics(provider.as_deref())
+}
+
+/// UI errors land in the same log. `source` defaults to "ui";
+/// known tags (updater, voice, window, ...) pass through.
+#[tauri::command]
+fn frontend_log(level: String, source: Option<String>, message: String, detail: Option<String>) {
+    let source = source
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ui".to_string());
+    logging::log(
+        logging::Level::parse(&level),
+        &source,
+        &message,
+        detail.as_deref(),
+    );
 }
 
 // ===========================================================================
@@ -688,6 +884,7 @@ fn ensure_settings_files() {
         if !path.is_file() {
             let settings = settings_bridge::load_settings().unwrap_or_default();
             if let Err(e) = settings_bridge::persist_settings(settings) {
+                logging::error("app", &format!("could not create settings file: {e}"));
                 eprintln!("parwaz: could not create settings file: {e}");
             }
         }
@@ -719,10 +916,19 @@ fn spawn_session(app: &AppHandle) {
     let (settings, snapshot) = match build_snapshot(&state) {
         Ok(pair) => pair,
         Err(e) => {
+            logging::error("session", &format!("session not started: {e}"));
             eprintln!("parwaz: session not started: {e}");
             return;
         }
     };
+    // Provider name only — keys never enter the log.
+    logging::info(
+        "session",
+        &format!(
+            "starting session engine (provider {})",
+            settings.provider_id
+        ),
+    );
     let consent_path = settings_bridge::parwaz_config_dir()
         .ok()
         .map(|dir| dir.join("consent.json"));
@@ -794,7 +1000,80 @@ fn on_session_event(
     {
         fly_buddy(app.clone(), *point, flight_gen.clone());
     }
+    log_session_event(&event);
     let _ = app.emit("parwaz://session", session_event_json(&event));
+}
+
+/// Session event -> structured log. Only short kinds/results are
+/// recorded: task text, Say text, consent/confirmation summaries
+/// and TaskDone summaries are content and never logged. LogLine
+/// messages are diagnostics by contract (no keys/titles/screen
+/// content) and are redacted again in logging.rs.
+fn log_session_event(event: &SessionEvent) {
+    match event {
+        SessionEvent::LogLine {
+            level,
+            source,
+            message,
+        } => {
+            let level = match level {
+                LogLevel::Info => logging::Level::Info,
+                LogLevel::Warn => logging::Level::Warn,
+                LogLevel::Error => logging::Level::Error,
+            };
+            logging::log(level, source.as_str(), message, None);
+        }
+        SessionEvent::Status {
+            state: SessionState::Failed { reason },
+        } => logging::error("session", &format!("session failed: {reason}")),
+        SessionEvent::Status { state } => {
+            let name = match state {
+                SessionState::Idle => "idle",
+                SessionState::Starting => "starting",
+                SessionState::Running { .. } => "running",
+                SessionState::Stopping => "stopping",
+                SessionState::Stopped => "stopped",
+                SessionState::Failed { .. } => "failed",
+            };
+            logging::debug("session", &format!("status {name}"));
+        }
+        SessionEvent::ConsentRequest { kind, .. } => {
+            let kind = match kind {
+                ConsentKind::Drive => "drive",
+                ConsentKind::RecipientDisclosure => "recipient_disclosure",
+            };
+            logging::info("consent", &format!("consent requested ({kind})"));
+        }
+        SessionEvent::ConfirmationRequest { countdown_s, .. } => logging::info(
+            "consent",
+            &format!("confirmation requested (timeout {countdown_s}s)"),
+        ),
+        SessionEvent::BrainReady {
+            provider,
+            stt,
+            verified,
+        } => logging::info(
+            "brain",
+            &format!(
+                "brain ready provider={} stt={} verified={verified}",
+                provider.as_deref().unwrap_or("unknown"),
+                stt.as_deref().unwrap_or("unknown")
+            ),
+        ),
+        SessionEvent::Step { text, .. } => {
+            // Short command kind only ("Opening Chrome", "click").
+            logging::debug("fastpath", &format!("step: {text}"));
+        }
+        SessionEvent::BuddyTarget { label, .. } => {
+            logging::debug("buddy", &format!("buddy target: {label}"));
+        }
+        SessionEvent::TaskDone { .. } => logging::info("session", "task done"),
+        SessionEvent::TaskFailed { reason, .. } => {
+            logging::error("session", &format!("task failed: {reason}"))
+        }
+        // Say / Label carry spoken/status content; not logged.
+        SessionEvent::Say { .. } | SessionEvent::Label { .. } => {}
+    }
 }
 
 /// SessionEvent DTO (Lane M): PascalCase kind in `type` (mirrored in
@@ -816,9 +1095,14 @@ fn session_event_json(event: &SessionEvent) -> serde_json::Value {
             };
             serde_json::json!({ "kind": "Status", "type": "Status", "state": name, "taskId": task_id, "reason": reason })
         }
-        SessionEvent::LogLine { level, message } => serde_json::json!({
+        SessionEvent::LogLine {
+            level,
+            source,
+            message,
+        } => serde_json::json!({
             "kind": "LogLine", "type": "LogLine",
             "level": match level { LogLevel::Info => "info", LogLevel::Warn => "warn", LogLevel::Error => "error" },
+            "source": source.as_str(),
             "message": message,
         }),
         SessionEvent::ConsentRequest {
@@ -1042,14 +1326,22 @@ fn start_task(
         return Err("That task is too long (4000 characters max).".into());
     }
     // Fresh keys/settings/consent apply to this task.
-    let settings = refresh_session_settings(&state)?;
+    let settings = refresh_session_settings(&state).map_err(|e| {
+        logging::error("session", &format!("task not started: {e}"));
+        e
+    })?;
     let mode_name = mode
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .unwrap_or(&settings.default_mode);
-    let mode = parwaz_session::mode_from_str(mode_name)
-        .ok_or_else(|| format!("Unknown mode \"{mode_name}\"."))?;
+    let mode = parwaz_session::mode_from_str(mode_name).ok_or_else(|| {
+        logging::warn(
+            "session",
+            &format!("task not started: unknown mode {mode_name}"),
+        );
+        format!("Unknown mode \"{mode_name}\".")
+    })?;
     let task_id = task_id
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
@@ -1061,28 +1353,49 @@ fn start_task(
                 .unwrap_or(0);
             format!("task-{millis}-{seq}")
         });
-    state.send(GuiCommand::StartTask {
-        task_id: task_id.clone(),
-        text,
-        mode,
-        // Per-task Drive consent comes from the card; the engine asks
-        // when this is false in Drive mode. Never persisted always-on.
-        drive_consent: drive_consent.unwrap_or(false),
-        source: match source.as_deref() {
-            Some("voice") => TaskSource::Voice,
-            Some("fastpath") | Some("fast-path") => TaskSource::FastPath,
-            _ => TaskSource::Typed,
+    let task_source = match source.as_deref() {
+        Some("voice") => TaskSource::Voice,
+        Some("fastpath") | Some("fast-path") => TaskSource::FastPath,
+        _ => TaskSource::Typed,
+    };
+    // Kind/mode only — the task text itself is never logged.
+    logging::info(
+        if task_source == TaskSource::FastPath {
+            "fastpath"
+        } else if task_source == TaskSource::Voice {
+            "voice"
+        } else {
+            "session"
         },
-        target_app: target_app
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty()),
-    })?;
+        &format!("task started (mode {mode_name})"),
+    );
+    state
+        .send(GuiCommand::StartTask {
+            task_id: task_id.clone(),
+            text,
+            mode,
+            // Per-task Drive consent comes from the card; the engine asks
+            // when this is false in Drive mode. Never persisted always-on.
+            drive_consent: drive_consent.unwrap_or(false),
+            source: task_source,
+            target_app: target_app
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+        })
+        .map_err(|e| {
+            logging::error("session", &format!("task not started: {e}"));
+            e
+        })?;
     Ok(task_id)
 }
 
 #[tauri::command]
 fn stop_task(state: tauri::State<'_, HostState>) -> Result<(), String> {
-    state.send(GuiCommand::StopTask)
+    logging::info("session", "task stop requested");
+    state.send(GuiCommand::StopTask).map_err(|e| {
+        logging::warn("session", &format!("stop failed: {e}"));
+        e
+    })
 }
 
 #[tauri::command]
@@ -1129,11 +1442,29 @@ fn handle_consent_answer(
         .unwrap_or_else(|e| e.into_inner()) = approved;
     // Apply before answering, so the restarted brain (if any) is the
     // one the task runs on.
-    let _ = refresh_session_settings(state);
-    state.send(GuiCommand::ConsentAnswer {
-        request_id,
-        accepted,
-    })
+    if let Err(e) = refresh_session_settings(state) {
+        logging::warn(
+            "consent",
+            &format!("settings refresh before consent answer failed: {e}"),
+        );
+    }
+    logging::info(
+        "consent",
+        if accepted {
+            "consent accepted"
+        } else {
+            "consent refused"
+        },
+    );
+    state
+        .send(GuiCommand::ConsentAnswer {
+            request_id,
+            accepted,
+        })
+        .map_err(|e| {
+            logging::error("consent", &format!("consent answer not delivered: {e}"));
+            e
+        })
 }
 
 /// Lane M: consent_answer {requestId, accepted, decision, providerId,
@@ -1188,6 +1519,14 @@ fn consent_decision(
 /// answered through this path too and routed back as consent answers
 /// by request id.
 fn handle_confirmation_answer(state: &HostState, id: String, approved: bool) -> Result<(), String> {
+    logging::info(
+        "consent",
+        if approved {
+            "confirmation approved"
+        } else {
+            "confirmation refused"
+        },
+    );
     let was_drive = state
         .drive_consent_ids
         .lock()
@@ -1256,7 +1595,11 @@ struct WindowListItem {
 /// Empty off Windows — the picker shows its honest unavailable state.
 #[tauri::command]
 fn list_windows() -> Result<Vec<WindowListItem>, String> {
-    Ok(freefall_windows::fastpath::list_windows()?
+    Ok(freefall_windows::fastpath::list_windows()
+        .map_err(|e| {
+            logging::warn("fastpath", &format!("list_windows failed: {e}"));
+            e
+        })?
         .into_iter()
         .map(|entry| WindowListItem {
             id: entry.id,
@@ -1287,11 +1630,13 @@ fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
         || host.is_empty()
         || !(host.contains('.') || host.starts_with("localhost"))
     {
+        logging::warn("app", "external link refused (not a plain http(s) URL)");
         return Err("Only http(s) links can be opened.".into());
     }
-    app.opener()
-        .open_url(url, None::<String>)
-        .map_err(|_| "Could not open that link in your browser.".to_string())
+    app.opener().open_url(url, None::<String>).map_err(|e| {
+        logging::warn("app", &format!("could not open external link: {e}"));
+        "Could not open that link in your browser.".to_string()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,7 +1683,10 @@ fn speak_text(text: String) -> Result<(), String> {
             .stderr(std::process::Stdio::null())
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .spawn()
-            .map_err(|_| "Windows speech could not start on this PC.".to_string())?;
+            .map_err(|e| {
+                logging::warn("voice", &format!("Windows speech could not start: {e}"));
+                "Windows speech could not start on this PC.".to_string()
+            })?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
@@ -1348,6 +1696,7 @@ fn speak_text(text: String) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = text;
+        logging::warn("voice", "spoken replies unavailable on this platform");
         Err("Spoken replies use the Windows voice and are not available on this platform.".into())
     }
 }
@@ -1362,11 +1711,15 @@ fn stop_speaking() {
 /// or echoed in errors.
 #[tauri::command]
 async fn transcribe_audio(audio_base64: String, mime: Option<String>) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         transcribe_blocking(&audio_base64, mime.as_deref().unwrap_or("audio/webm"))
     })
     .await
-    .map_err(|_| "Transcription did not finish.".to_string())?
+    .map_err(|_| "Transcription did not finish.".to_string())?;
+    if let Err(e) = &result {
+        logging::warn("voice", &format!("transcription failed: {e}"));
+    }
+    result
 }
 
 fn transcribe_blocking(audio_base64: &str, mime: &str) -> Result<String, String> {
@@ -1407,7 +1760,7 @@ fn transcribe_agent() -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(90)))
         .http_status_as_error(false)
         .max_redirects(0)
-        .user_agent("Parwaz/0.1.1")
+        .user_agent(concat!("Parwaz/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
 }
@@ -1658,6 +2011,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "command" => toggle_command_bar_window(app),
             "settings" => open_settings_tab(app, None),
             "quit" => {
+                logging::info("app", "quit requested from tray");
                 QUITTING.store(true, Ordering::SeqCst);
                 shutdown_session(app);
                 stop_speech_child();
@@ -1687,7 +2041,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn run() {
-    tauri::Builder::default()
+    // Logger first: startup and panic errors must be captured.
+    init_logging();
+    logging::info(
+        "app",
+        &format!(
+            "Parwaz {} starting on {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
+    let result = tauri::Builder::default()
         .manage(HostState::new())
         // In-app auto-update (Lane D): signed artifacts from GitHub
         // Releases (plugins.updater in tauri.conf.json); process
@@ -1699,6 +2064,7 @@ pub fn run() {
         // One Parwaz only: a second launch focuses the main window
         // (one buddy, one brain, one input monitor — ui-spec §2).
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            logging::info("app", "second launch ignored; focusing main window");
             show(app, MAIN);
         }))
         // Ctrl+Space toggles the command bar. Phase 2 adds hold-to-talk
@@ -1708,6 +2074,7 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
+                        logging::debug("window", "Ctrl+Space shortcut pressed");
                         toggle_command_bar_window(app);
                     }
                 })
@@ -1726,6 +2093,14 @@ pub fn run() {
             drag_companion,
             end_companion_drag,
             quit_app,
+            // Lane A structured logs
+            get_logs,
+            clear_logs,
+            export_logs,
+            open_log_folder,
+            log_stats,
+            copy_diagnostics,
+            frontend_log,
             // Lane N session + host commands
             start_task,
             stop_task,
@@ -1751,7 +2126,15 @@ pub fn run() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
-            build_tray(&handle)?;
+            wire_log_sink(&handle);
+            if let Err(e) = build_tray(&handle) {
+                logging::error("app", &format!("tray setup failed: {e}"));
+                return Err(e.into());
+            }
+            // Updater plugin is registered above; update checks run
+            // from the UI and report failures via frontend_log
+            // (source "updater").
+            logging::info("updater", "updater ready");
 
             // Companion: restore the user-parked position (or default
             // perch), start click-through, then let the hit-test thread
@@ -1778,20 +2161,39 @@ pub fn run() {
             if let Err(e) = handle.global_shortcut().register(talk) {
                 // Another app may own Ctrl+Space; Parwaz still works via
                 // tray/main window. Settings → Shortcut will surface this.
+                logging::error("window", &format!("could not register Ctrl+Space: {e}"));
                 eprintln!("parwaz: could not register Ctrl+Space: {e}");
             }
+            logging::info("app", "startup complete");
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 if !QUITTING.load(Ordering::SeqCst) {
                     // Close hides to tray; the buddy stays alive.
                     // Quit is explicit (tray → Quit Parwaz).
+                    logging::debug(
+                        "window",
+                        &format!("window {} hidden to tray", window.label()),
+                    );
                     api.prevent_close();
-                    let _ = window.hide();
+                    if let Err(e) = window.hide() {
+                        logging::warn(
+                            "window",
+                            &format!("could not hide window {}: {e}", window.label()),
+                        );
+                    }
                 }
             }
+            WindowEvent::Destroyed => {
+                logging::warn("window", &format!("window {} destroyed", window.label()));
+            }
+            _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Parwaz");
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        logging::error("app", &format!("error while running Parwaz: {e}"));
+        eprintln!("error while running Parwaz: {e}");
+        std::process::exit(1);
+    }
 }

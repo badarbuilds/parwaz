@@ -14,25 +14,30 @@ How it fits together:
 - Rust: `tauri-plugin-updater` + `tauri-plugin-process` (relaunch after
   install), registered in `src-tauri/src/lib.rs`; permissions
   `updater:default` + `process:default` in `src-tauri/capabilities/default.json`.
-- UI: `ui/src/updater.ts` — `checkForUpdates()` / `installUpdate()` with
-  plain-English strings and graceful offline / not-configured states.
-- `.github/workflows/release.yml`: on a `v*` tag, builds on Windows, signs
-  the updater artifacts, generates `latest.json`, and creates the GitHub
-  Release with installer + `.sig` + `latest.json`.
+- UI: `ui/src/updater.ts` — `initUpdaterAutoCheck()` (startup check +
+  banner: Update available → Download and install with progress →
+  Restart Parwaz), plus `checkForUpdates()` / `installUpdate()` for the
+  manual Settings button. Plain-English strings; offline / not-configured
+  states never block or nag.
+- `.github/workflows/release.yml`: on a `v*` tag (or manual
+  `workflow_dispatch` for an existing tag), builds on Windows, signs the
+  updater artifacts, generates `latest.json`, creates the GitHub Release
+  with installer + `.sig` + `latest.json`, then verifies the
+  `releases/latest/download/latest.json` endpoint serves that version.
 
 ## Bridge caveat (read first)
 
-The currently installed **0.1.0 has no updater in it**, so it can never
-update itself. The first updater-enabled build (the "bridge" build) must be
+**0.1.0 has no updater in it**, so it can never update itself. The first
+updater-enabled build (the "bridge" build — **0.1.1, Build #5**) must be
 installed **manually once** — download its exe and run it like before.
-From that copy onward, every newer signed release installs in-app.
+From that copy onward, every newer signed release installs in-app. If
+0.1.1 is already installed, no manual install is needed ever again.
 
 Consequences:
 
-- The bridge build can keep version 0.1.0 or be bumped (e.g. 0.1.1); either
-  way, the first release users receive in-app must have a **higher** version
-  than the bridge copy they installed. The updater only offers strictly
-  newer versions.
+- The first release received in-app must have a **higher** version than
+  the bridge copy installed (0.1.2 > 0.1.1 ✓). The updater only offers
+  strictly newer versions.
 - If the signing key is ever lost or rotated, installed copies reject new
   releases (they trust only the public key baked into them) and everyone
   needs another manual bridge install. Treat the private key accordingly.
@@ -68,6 +73,80 @@ snapshot sync. `.github/workflows/release.yml` (and the `build-windows.yml`
 change) must be uploaded via Chrome / the github.com web UI before tagging
 a release.
 
+### Safer than clipboard paste (preferred if available)
+
+Pasting into the GitHub web UI works, but the key then transits the
+clipboard. If the key file is on a machine where Badar is logged into the
+GitHub CLI, this sets the same secret with the value never displayed,
+copied, or put in shell history:
+
+```sh
+gh secret set TAURI_SIGNING_PRIVATE_KEY --repo badarbuilds/parwaz < parwaz-updater.key
+```
+
+Note the key currently lives only on the coordinator VM
+(`~/workspace/parwaz/updater-keys/`, chmod 600; `gh` there is not logged
+in), so either the file must reach Badar's PC by a secure route he
+chooses (e.g. his password manager — never chat/email), or he pastes via
+the web UI from a copy he holds. Do not send the key through chat to
+bridge that gap. Optional hardening afterwards: move the secret into a
+GitHub *environment* secret (e.g. `release`) with a required reviewer and
+add `environment: release` to the release job, so the key is only
+exposed to approved release runs. There is no KMS/OIDC signing path for
+Tauri updater artifacts — the raw key must exist in the signing job.
+
+## One-time setup vs automatic forever (0.1.2 sequencing)
+
+**Yes — 0.1.2 (Logs) can arrive purely via Check for updates**, because
+0.1.1 already contains the updater, the endpoint, and the matching
+public key (verified: `tauri.conf.json` pubkey == `parwaz-updater.pub`).
+Nothing about 0.1.2 needs a manual reinstall. What is missing is only
+the publishing side.
+
+One-time steps (Badar, once ever):
+
+1. Upload `.github/workflows/release.yml` via Chrome / github.com web UI
+   (the Muse GitHub App cannot push workflow files). Until it is on
+   `main`, pushing a tag triggers nothing.
+2. Add the `TAURI_SIGNING_PRIVATE_KEY` repo secret (above). No password
+   secret — the key is passwordless; the workflow tolerates it unset.
+3. Make sure the bridge copy is installed: 0.1.1 (Build #5) installed
+   manually once. If it already is, skip. (0.1.0 cannot self-update.)
+
+Then, to ship 0.1.2: push the 0.1.2 code and tag `v0.1.2` (or, if the tag
+was pushed before `release.yml` landed, run the workflow manually via
+Actions → Release → Run workflow with tag `v0.1.2`). The workflow builds,
+signs, publishes the release, and verifies `latest.json`. The installed
+0.1.1 then sees 0.1.2 on its next startup check (or Settings → Check for
+updates) and installs it in-app.
+
+Automatic forever after: every future version is just bump + tag. The
+workflow signs and publishes; installed copies check on startup, show
+"Parwaz X.Y.Z is available", and install on one click + restart. No exe
+handling, no secret re-entry, no workflow re-upload (unless it changes).
+
+## Startup auto-check integration
+
+`ui/src/updater.ts` exports `initUpdaterAutoCheck()`. Integration lane:
+call it once from the **main window only** in `ui/src/main.ts` (not
+companion/command/settings — one check per launch):
+
+```ts
+import { initUpdaterAutoCheck } from './updater';
+import { loadSettings } from './store';
+
+// after renderMain(root) / renderOnboarding(...) in the default case:
+initUpdaterAutoCheck({ enabled: () => loadSettings().checkUpdates });
+```
+
+It waits ~10s, honours the Settings toggle at fire time, stays silent
+when up-to-date/offline/not-configured, and shows the built-in banner
+(Update available → Download and install with % progress → Restart
+Parwaz; Later dismisses until next launch; failures show a plain-English
+retry). Pass `onAvailable` to render custom UI instead. The Settings
+toggle label currently says "Check for updates every day" — with this
+wired it is really "when Parwaz starts"; rename in `views/settings.ts`.
+
 ## Cutting a release
 
 1. Bump the version everywhere it must match:
@@ -81,12 +160,14 @@ a release.
 2. Commit/push as usual (workflow files via Chrome, see above).
 3. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`
    (the tag must equal `v` + the `tauri.conf.json` version; the workflow
-   refuses otherwise).
+   refuses otherwise). Re-running for an existing tag: Actions → Release
+   → Run workflow → enter the tag (it builds exactly that tag's code).
 4. `release.yml` builds, signs, and publishes the GitHub Release with
    `Parwaz_X.Y.Z_x64-setup.exe`, its `.sig`, and `latest.json`.
    Publish it as a normal release (not draft/prerelease) so
    `releases/latest/download/latest.json` resolves to it.
-5. Installed copies see it on their next update check and install in-app.
+5. Installed copies see it on their next startup check (banner) or
+   Settings → Check for updates, and install in-app.
 
 ## Local builds
 

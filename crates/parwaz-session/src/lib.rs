@@ -33,6 +33,38 @@
 //! - Still missing: brain-planned `open "app"` commands (core refuses
 //!   them in acting modes; the fast path covers "open Chrome"), and
 //!   client `send_audio` (voice arrives as transcript text only).
+//!
+//! # Logging (host forwarding contract)
+//!
+//! Diagnostics ride the same event channel as
+//! [`SessionEvent::LogLine`] `{ level, source, message }`, where
+//! `level` is debug/info/warn/error and `source` is one of
+//! session/brain/provider/voice/consent/fastpath (the host
+//! `LogEntry` vocabulary; [`LogLevel::as_str`] /
+//! [`LogSource::as_str`] give the exact strings). The host forwards
+//! each one into its logging core, e.g.
+//!
+//! ```ignore
+//! if let Some((level, source, message)) = event.log_parts() {
+//!     logging.push(level.as_str(), source.as_str(), message);
+//!     // Brain-origin lines may instead go through Lane A's
+//!     // log_brain_line(level.as_str(), message) if the host keeps
+//!     // a separate brain sink; do not forward twice.
+//! }
+//! ```
+//!
+//! Messages are built by [`log_line`], which forces one line, caps
+//! the length, and scrubs token shapes ([`sanitize_log_message`]).
+//! Producers log kinds/results/ids only: never task text, typed
+//! text, screenshots, window titles, summaries, or key values
+//! (provider *names/models* only). The brain process itself writes
+//! the same vocabulary to stderr as `LEVEL source message`
+//! (`brain/src/freefall/hostlog.py`); whoever drains the brain's
+//! captured output forwards those lines through the host's
+//! `log_brain_line(level, line)`. Note `StartedBrain`
+//! (crates/windows) currently exposes only `note:` lines and an
+//! exit summary, so live brain stderr needs a drain API there
+//! before every brain line can surface in the host log.
 
 pub mod engine;
 pub mod fastpath;
@@ -121,10 +153,12 @@ pub enum SessionEvent {
     Status {
         state: SessionState,
     },
-    /// Activity/diagnostics line. Never contains keys, tokens, window
-    /// titles, or screen content.
+    /// Activity/diagnostics line for the host log. Never contains
+    /// keys, tokens, task/typed text, window titles, or screen
+    /// content. Build via [`log_line`] so the message is sanitized.
     LogLine {
         level: LogLevel,
+        source: LogSource,
         message: String,
     },
     /// Show the consent card; reply `GuiCommand::ConsentAnswer`.
@@ -193,9 +227,199 @@ pub enum SessionState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
+    Debug,
     Info,
     Warn,
     Error,
+}
+
+impl LogLevel {
+    /// Host `LogEntry` level string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        }
+    }
+
+    /// Parse a host/brain level string (case-insensitive;
+    /// "warning" is accepted as warn).
+    pub fn parse(s: &str) -> Option<LogLevel> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "debug" => Some(LogLevel::Debug),
+            "info" => Some(LogLevel::Info),
+            "warn" | "warning" => Some(LogLevel::Warn),
+            "error" => Some(LogLevel::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Which subsystem a log line came from. Mirrors the host
+/// `LogEntry` source vocabulary exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogSource {
+    Session,
+    Brain,
+    Provider,
+    Voice,
+    Consent,
+    FastPath,
+}
+
+impl LogSource {
+    /// Host `LogEntry` source string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogSource::Session => "session",
+            LogSource::Brain => "brain",
+            LogSource::Provider => "provider",
+            LogSource::Voice => "voice",
+            LogSource::Consent => "consent",
+            LogSource::FastPath => "fastpath",
+        }
+    }
+
+    /// Parse a host/brain source string (case-insensitive).
+    pub fn parse(s: &str) -> Option<LogSource> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "session" => Some(LogSource::Session),
+            "brain" => Some(LogSource::Brain),
+            "provider" => Some(LogSource::Provider),
+            "voice" => Some(LogSource::Voice),
+            "consent" => Some(LogSource::Consent),
+            "fastpath" => Some(LogSource::FastPath),
+            _ => None,
+        }
+    }
+}
+
+impl SessionEvent {
+    /// `(level, source, message)` when this event is a log line —
+    /// the host's cue to forward it into its logging core (see the
+    /// crate-level logging contract).
+    pub fn log_parts(&self) -> Option<(LogLevel, LogSource, &str)> {
+        match self {
+            SessionEvent::LogLine {
+                level,
+                source,
+                message,
+            } => Some((*level, *source, message)),
+            _ => None,
+        }
+    }
+}
+
+/// Longest log message kept; longer text is cut (after scrubbing,
+/// so a secret is never left half-visible at the cap).
+pub const LOG_MESSAGE_MAX: usize = 500;
+
+/// Build a sanitized [`SessionEvent::LogLine`]. All producers go
+/// through here; constructing the variant directly bypasses the
+/// scrub and is reserved for tests comparing exact events.
+pub fn log_line(level: LogLevel, source: LogSource, message: impl Into<String>) -> SessionEvent {
+    SessionEvent::LogLine {
+        level,
+        source,
+        message: sanitize_log_message(&message.into()),
+    }
+}
+
+/// One line, token shapes scrubbed, length capped. This is a
+/// backstop — producers must still log kinds/results only, never
+/// task text or key values. Scrubbed: `Bearer`/`Basic` credentials,
+/// `api_key=`/`token=`/`secret=`/`password=`/`authorization=`
+/// values (incl. URL query params), URL userinfo, and known key
+/// shapes (`sk-…`, `AIza…`, `xox…-…`, `vck_…`, JWTs).
+pub fn sanitize_log_message(message: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for token in message.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if redact_next {
+            // "Authorization: Bearer <token>": the scheme word is
+            // not the secret; keep it and redact what follows.
+            if lower == "bearer" || lower == "basic" {
+                out.push(token.to_string());
+                continue;
+            }
+            out.push("[redacted]".into());
+            redact_next = false;
+            continue;
+        }
+        let label = lower.trim_end_matches(':');
+        if lower == "bearer"
+            || lower == "basic"
+            || (lower.ends_with(':')
+                && (label == "authorization"
+                    || label.ends_with("api_key")
+                    || label.ends_with("apikey")
+                    || label.ends_with("token")
+                    || label.ends_with("secret")
+                    || label.ends_with("password")))
+        {
+            out.push(token.to_string());
+            redact_next = true;
+            continue;
+        }
+        out.push(scrub_token(token));
+    }
+    let joined = out.join(" ");
+    if joined.chars().count() > LOG_MESSAGE_MAX {
+        joined.chars().take(LOG_MESSAGE_MAX).collect()
+    } else {
+        joined
+    }
+}
+
+fn scrub_token(token: &str) -> String {
+    // URL userinfo: scheme://user:pass@host -> scheme://[redacted]@host
+    let mut token = token.to_string();
+    if let Some(scheme_end) = token.find("://") {
+        if let Some(at) = token.rfind('@') {
+            if at > scheme_end + 3 {
+                token = format!("{}://[redacted]{}", &token[..scheme_end], &token[at..]);
+            }
+        }
+    }
+    // name=value / name:value where the name smells like a secret.
+    for sep in ['=', ':'] {
+        if let Some((name, _value)) = token.split_once(sep) {
+            // Last path/query segment, so ".../x?key=…" and
+            // "...&api_key=…" are caught, not just a bare "key=…".
+            let key = name
+                .rsplit(['?', '&', ';', '/'])
+                .next()
+                .unwrap_or(name)
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .to_ascii_lowercase();
+            let secret_name = key == "key"
+                || key.ends_with("api_key")
+                || key.ends_with("apikey")
+                || key.ends_with("token")
+                || key.ends_with("secret")
+                || key.ends_with("password")
+                || key == "authorization";
+            // A bare "name:" with the value in the next token is
+            // handled by producers not logging values at all; only
+            // scrub when a value is attached here.
+            if secret_name && token.len() > name.len() + 1 {
+                return format!("{name}{sep}[redacted]");
+            }
+        }
+    }
+    let bare = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
+    let key_shape = (bare.starts_with("sk-") && bare.len() > 11)
+        || (bare.starts_with("AIza") && bare.len() > 20)
+        || (bare.starts_with("vck_") && bare.len() > 20)
+        || (bare.starts_with("xox") && bare.as_bytes().get(4) == Some(&b'-') && bare.len() > 12)
+        || (bare.starts_with("eyJ") && bare.matches('.').count() == 2 && bare.len() > 20);
+    if key_shape {
+        return "[redacted]".into();
+    }
+    token
 }
 
 /// Parse a mode string as stored in settings / sent by the UI.
@@ -326,16 +550,18 @@ fn stub_loop(
     });
     loop {
         while let Ok((request_id, accepted)) = consent_rx.try_recv() {
-            let _ = event_tx.send(SessionEvent::LogLine {
-                level: LogLevel::Info,
-                message: format!("consent {request_id}: accepted={accepted}"),
-            });
+            let _ = event_tx.send(log_line(
+                LogLevel::Info,
+                LogSource::Consent,
+                format!("consent decision request={request_id} accepted={accepted}"),
+            ));
         }
         while let Ok((confirm_id, approved)) = confirm_rx.try_recv() {
-            let _ = event_tx.send(SessionEvent::LogLine {
-                level: LogLevel::Info,
-                message: format!("confirmation {confirm_id}: approved={approved}"),
-            });
+            let _ = event_tx.send(log_line(
+                LogLevel::Info,
+                LogSource::Consent,
+                format!("confirmation decision confirm={confirm_id} approved={approved}"),
+            ));
         }
         let cmd = match cmd_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(cmd) => cmd,
@@ -344,6 +570,16 @@ fn stub_loop(
         };
         match cmd {
             GuiCommand::StartTask { task_id, .. } => {
+                let _ = event_tx.send(log_line(
+                    LogLevel::Info,
+                    LogSource::Session,
+                    format!("task started id={task_id} (stub)"),
+                ));
+                let _ = event_tx.send(log_line(
+                    LogLevel::Warn,
+                    LogSource::Session,
+                    format!("task failed id={task_id} result=stub_no_brain"),
+                ));
                 let _ = event_tx.send(SessionEvent::TaskFailed {
                     task_id: Some(task_id),
                     reason: "stub session: no brain or backends in this build".into(),
@@ -355,19 +591,21 @@ fn stub_loop(
                 });
             }
             GuiCommand::SetMode { mode } => {
-                let _ = event_tx.send(SessionEvent::LogLine {
-                    level: LogLevel::Info,
-                    message: format!("mode set to {}", mode_as_str(mode)),
-                });
+                let _ = event_tx.send(log_line(
+                    LogLevel::Info,
+                    LogSource::Session,
+                    format!("mode set to {}", mode_as_str(mode)),
+                ));
                 let _ = event_tx.send(SessionEvent::Status {
                     state: SessionState::Idle,
                 });
             }
             GuiCommand::SettingsSnapshot(_) => {
-                let _ = event_tx.send(SessionEvent::LogLine {
-                    level: LogLevel::Info,
-                    message: "settings snapshot received (stub)".into(),
-                });
+                let _ = event_tx.send(log_line(
+                    LogLevel::Info,
+                    LogSource::Session,
+                    "settings snapshot received (stub)",
+                ));
             }
             GuiCommand::ConsentAnswer { .. } | GuiCommand::ConfirmationAnswer { .. } => {
                 unreachable!("handle routes answers to dedicated channels")
@@ -403,6 +641,67 @@ mod tests {
     }
 
     #[test]
+    fn log_vocabulary_matches_host_contract() {
+        for (level, text) in [
+            (LogLevel::Debug, "debug"),
+            (LogLevel::Info, "info"),
+            (LogLevel::Warn, "warn"),
+            (LogLevel::Error, "error"),
+        ] {
+            assert_eq!(level.as_str(), text);
+            assert_eq!(LogLevel::parse(text), Some(level));
+            assert_eq!(LogLevel::parse(&text.to_uppercase()), Some(level));
+        }
+        assert_eq!(LogLevel::parse("warning"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("trace"), None);
+        for (source, text) in [
+            (LogSource::Session, "session"),
+            (LogSource::Brain, "brain"),
+            (LogSource::Provider, "provider"),
+            (LogSource::Voice, "voice"),
+            (LogSource::Consent, "consent"),
+            (LogSource::FastPath, "fastpath"),
+        ] {
+            assert_eq!(source.as_str(), text);
+            assert_eq!(LogSource::parse(text), Some(source));
+        }
+        assert_eq!(LogSource::parse("ui"), None);
+        let ev = log_line(LogLevel::Warn, LogSource::Provider, "provider call failed");
+        assert_eq!(
+            ev.log_parts(),
+            Some((LogLevel::Warn, LogSource::Provider, "provider call failed"))
+        );
+        assert_eq!(SessionEvent::Say { text: "hi".into() }.log_parts(), None);
+    }
+
+    #[test]
+    fn sanitize_scrubs_secrets_and_flattens() {
+        let dirty = "failed\nAuthorization: Bearer abcdef123456 api_key=sk-1234567890abcdef \
+                     url https://user:hunter2pass@example.com/x?key=AIzaSyA1234567890123456789012345 \
+                     token: tok_123456789 jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart \
+                     provider=gemini model=gemini-3.5-flash-lite status=429";
+        let clean = sanitize_log_message(dirty);
+        for secret in [
+            "abcdef123456",
+            "sk-1234567890abcdef",
+            "hunter2pass",
+            "AIzaSyA1234567890123456789012345",
+            "tok_123456789",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ] {
+            assert!(!clean.contains(secret), "{secret} leaked in: {clean}");
+        }
+        assert!(!clean.contains('\n'));
+        // Useful, non-secret fields survive.
+        assert!(clean.contains("provider=gemini"), "{clean}");
+        assert!(clean.contains("model=gemini-3.5-flash-lite"), "{clean}");
+        assert!(clean.contains("status=429"), "{clean}");
+        assert!(clean.contains("[redacted]"), "{clean}");
+        let long = sanitize_log_message(&"word ".repeat(300));
+        assert!(long.chars().count() <= LOG_MESSAGE_MAX);
+    }
+
+    #[test]
     fn stub_channel_round_trip() {
         let handle = SessionHandle::spawn_stub();
         assert_eq!(
@@ -418,6 +717,7 @@ mod tests {
             handle.recv_event_timeout(Duration::from_secs(5)),
             Some(SessionEvent::LogLine {
                 level: LogLevel::Info,
+                source: LogSource::Session,
                 message: "mode set to drive".into(),
             })
         );
@@ -437,6 +737,13 @@ mod tests {
                 target_app: None,
             })
             .unwrap();
+        // Two log lines (started/failed) precede the failure event.
+        for _ in 0..2 {
+            assert!(matches!(
+                handle.recv_event_timeout(Duration::from_secs(5)),
+                Some(SessionEvent::LogLine { .. })
+            ));
+        }
         match handle.recv_event_timeout(Duration::from_secs(5)) {
             Some(SessionEvent::TaskFailed {
                 task_id: Some(id),

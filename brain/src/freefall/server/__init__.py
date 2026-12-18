@@ -23,6 +23,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from .. import hostlog
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -168,13 +169,15 @@ class Hub:
                     SyntaxError,
                     struct.error,
                     OSError,
-                ):
+                ) as exc:
+                    hostlog.log("warn", "brain", f"bad event refused error={type(exc).__name__}")
                     await s.emit(
                         "error",
                         code="bad_event",
                         message="Invalid event or busy session",
                     )
-        except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError) as exc:
+            hostlog.log("warn", "brain", f"session.create refused error={type(exc).__name__}")
             await ws.close(1008, "invalid session.create or missing consent")
         except ConnectionClosed:
             pass
@@ -203,7 +206,8 @@ class Hub:
                     result = {"value": await next(iter(self.sessions)).call(**req)}
             except ValueError as exc:
                 result = {"error": str(exc)}
-            except Exception:
+            except Exception as exc:
+                hostlog.log("warn", "brain", f"control request failed error={type(exc).__name__}")
                 result = {"error": "control request failed"}
             writer.write(json.dumps(result).encode() + b"\n")
             await writer.drain()
@@ -278,10 +282,20 @@ class _ProbeFilter(logging.Filter):
         return not probe
 
 
+class _HostLogHandler(logging.Handler):
+    """websockets' log records as `LEVEL brain message` on stderr."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        hostlog.log(record.levelname, "brain", record.getMessage())
+
+
 def ws_logger() -> logging.Logger:
     log = logging.getLogger("freefall.server.ws")
     if not any(isinstance(f, _ProbeFilter) for f in log.filters):
         log.addFilter(_ProbeFilter())
+    if not any(isinstance(h, _HostLogHandler) for h in log.handlers):
+        log.addHandler(_HostLogHandler())
+    log.propagate = False
     return log
 
 

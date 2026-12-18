@@ -15,10 +15,11 @@ import {
   UPDATE_STRINGS, checkForUpdates, installUpdate, type UpdateCheck,
 } from '../updater';
 import { renderBuddySettings } from './buddy-settings';
+import { mountLogsNavBadge, renderLogs } from './logs';
 import { resetOnboarding } from './onboarding';
 import { esc, h, modeSegmented, segmented, settingRow, toggle } from './shared';
 
-type TabId = 'general' | 'buddy' | 'model' | 'voice' | 'modes' | 'privacy' | 'shortcut' | 'about';
+type TabId = 'general' | 'buddy' | 'model' | 'voice' | 'modes' | 'privacy' | 'shortcut' | 'logs' | 'about';
 const TABS: { id: TabId; label: string; icon: IconName }[] = [
   { id: 'general', label: 'General', icon: 'settings' },
   { id: 'buddy', label: 'Buddy', icon: 'smile' },
@@ -27,6 +28,7 @@ const TABS: { id: TabId; label: string; icon: IconName }[] = [
   { id: 'modes', label: 'Modes & Safety', icon: 'shield' },
   { id: 'privacy', label: 'Privacy', icon: 'lock' },
   { id: 'shortcut', label: 'Shortcuts', icon: 'keyboard' },
+  { id: 'logs', label: 'Logs', icon: 'layers' },
   { id: 'about', label: 'About', icon: 'info' },
 ];
 
@@ -58,6 +60,9 @@ export function renderSettings(root: HTMLElement, initialTab?: string): void {
     });
     tabButtons.set(t.id, b);
     sidebar.append(b);
+    // Error-count badge on the Logs tab (hidden in browser preview and
+    // when there are no errors); lives as long as the settings window.
+    if (t.id === 'logs') mountLogsNavBadge(b);
   }
 
   // Theme switch pinned in the sidebar: visible from every tab, instant.
@@ -97,7 +102,7 @@ export function renderSettings(root: HTMLElement, initialTab?: string): void {
     content.append(inner);
     ({
       general: tabGeneral, buddy: tabBuddy, model: tabModel, voice: tabVoice,
-      modes: tabModes, privacy: tabPrivacy, shortcut: tabShortcut, about: tabAbout,
+      modes: tabModes, privacy: tabPrivacy, shortcut: tabShortcut, logs: tabLogs, about: tabAbout,
     })[tab](inner);
     content.scrollTop = 0;
   }
@@ -717,6 +722,17 @@ export function renderSettings(root: HTMLElement, initialTab?: string): void {
       save(); renderTab();
     });
     card.append(settingRow('Defaults', 'Ctrl+Space to talk, Ctrl+Shift+Space for the command bar.', restore));
+  }
+
+  // ---------- Logs ----------
+  function tabLogs(inner: HTMLElement): void {
+    head(inner, 'Logs',
+      'What Parwaz has been doing, newest at the bottom. Logs stay on this PC and secrets are hidden automatically. Copy diagnostics when you need help.');
+    const host = h(`<div></div>`);
+    inner.append(host);
+    // renderLogs owns its toolbar + internally scrolling list; the
+    // returned cleanup unlistens and stops its timers on tab switch.
+    tabDispose = renderLogs(host, { showHeader: false });
   }
 
   // ---------- About ----------

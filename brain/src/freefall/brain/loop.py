@@ -23,7 +23,7 @@ from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
-from .. import draw
+from .. import draw, hostlog
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -552,10 +552,17 @@ class Brain:
             try:
                 provider = factory()
             except Exception as build_exc:
+                hostlog.log(
+                    "warn",
+                    "provider",
+                    f"provider fallback unavailable provider={hostlog.split_spec(spec)[0]} "
+                    f"model={hostlog.split_spec(spec)[1]} error={type(build_exc).__name__}",
+                )
                 self.print(f"fallback {spec} unavailable ({error_text(build_exc, limit=160)}); skipping it")
                 self._log("provider_fallback_skipped", spec=spec, error=error_text(build_exc, limit=300))
                 continue
             old = str(getattr(self.provider, "name", "the model"))
+            hostlog.provider_switch(old, spec, reason)
             self.provider = provider
             self.space = coordinate_space(provider, self.cfg.coordinate_space)
             self.provider_switches.append((old, spec, reason))
@@ -2454,6 +2461,7 @@ class Brain:
             except Exception as exc:
                 unreadable = self._model_failed and unreadable_reply(exc)
                 if unreadable and not reread and self._turn_commands == 0 and not self.killswitch.stopped:
+                    hostlog.provider_failure(getattr(self.provider, "name", ""), exc, level="warn")
                     # Public #1060: the model server could not read the
                     # reply (Ollama's Qwen tool-call parser) and nothing of
                     # this turn ran, so planning it once more is safe. Once
@@ -2488,6 +2496,7 @@ class Brain:
                     continue
                 wait = blip_delay(exc) if self._model_failed else None
                 if wait is not None and not blip_retried and self._turn_commands == 0 and not self.killswitch.stopped:
+                    hostlog.provider_failure(getattr(self.provider, "name", ""), exc, level="warn")
                     # A model blip (busy, a 5xx, a timeout, a dropped stream)
                     # before any line of this turn went to the dispatcher:
                     # nothing ran, so planning the turn once more is safe.
@@ -2517,6 +2526,7 @@ class Brain:
                         f"stopped ({error_text(exc, limit=200)}). Try again, or pick another model."
                     )
                 if self._model_failed:
+                    hostlog.provider_failure(getattr(self.provider, "name", ""), exc)
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
             reread = blip_retried = False

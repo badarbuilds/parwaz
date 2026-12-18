@@ -16,7 +16,7 @@ from contextlib import aclosing
 from pathlib import Path
 from typing import TextIO
 
-from . import __version__, app_status
+from . import __version__, app_status, hostlog
 from .config import Config, ConfigError, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
@@ -1876,17 +1876,25 @@ def cmd_serve(args):
                 flush=True,
             )
         except PointerError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
+                hostlog.log("error", "brain", f"pointer lane unavailable: {exc}")
+                return 2
     # A port outside 0-65535 reaches bind() as an OverflowError traceback, and
     # a host that cannot be resolved reaches it as socket.gaierror: both are
     # values the user typed, so say which one is wrong instead of crashing.
     if not 0 <= args.port <= 65535:
-        print(f"error: port must be 0-65535, got {args.port}", file=sys.stderr)
+        hostlog.log("error", "brain", f"port must be 0-65535, got {args.port}")
         return 2
     print(
         f"brain listening on ws://{args.host}:{args.port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
         flush=True,
+    )
+    # Structured twin for the host log: provider/model names only.
+    hostlog.log(
+        "info",
+        "brain",
+        f"brain listening provider={hostlog.split_spec(cfg.provider)[0]} "
+        f"model={hostlog.split_spec(cfg.provider)[1]} "
+        f"decider={hostlog.split_spec(cfg.decider)[0]}",
     )
     try:
         asyncio.run(serve(args.host, args.port, cfg))
@@ -1894,14 +1902,15 @@ def cmd_serve(args):
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
             check = f"netstat -ano | findstr :{args.port}" if sys.platform == "win32" else f"lsof -i :{args.port}"
-            print(
-                f"error: port {args.port} is already in use. Another brain may be running "
+            hostlog.log(
+                "error",
+                "brain",
+                f"port {args.port} is already in use. Another brain may be running "
                 f"(check with: {check}), or pass --port.",
-                file=sys.stderr,
             )
             return 2
         if isinstance(exc, socket.gaierror):
-            print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
+            hostlog.log("error", "brain", f"cannot listen on {args.host}:{args.port}: {exc.strerror or exc}")
             return 2
         raise
     except KeyboardInterrupt:
