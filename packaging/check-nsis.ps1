@@ -53,16 +53,22 @@ function Get-AppsEntry {
 }
 
 function Get-Shortcut {
+  # Recursive: Tauri NSIS puts Parwaz.lnk directly in Programs by default,
+  # but a startMenuFolder layout would nest it one level down.
   foreach ($Dir in $ShortcutDirs) {
-    $Candidate = Join-Path $Dir "Parwaz.lnk"
-    if (Test-Path -LiteralPath $Candidate) { return $Candidate }
+    $Found = @(Get-ChildItem -LiteralPath $Dir -Recurse -Filter "Parwaz*.lnk" -File -ErrorAction SilentlyContinue)
+    if ($Found.Count -gt 0) { return $Found[0].FullName }
   }
   return $null
 }
 
 function Invoke-Silent([string] $File, [string[]] $Arguments, [string] $What) {
   $p = Start-Process -FilePath $File -ArgumentList $Arguments -Wait -PassThru
-  if ($p.ExitCode -ne 0) { throw "$What exited with $($p.ExitCode)" }
+  $p.WaitForExit(); $p.Refresh()
+  $Code = $p.ExitCode
+  Write-Host "$What exit code: $Code"
+  if ($null -eq $Code) { throw "$What exit code unavailable" }
+  if ($Code -ne 0) { throw "$What exited with $Code" }
 }
 
 if (Get-AppsEntry) { throw "Parwaz is already installed on this machine; this check needs a clean one" }
@@ -71,14 +77,19 @@ if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir already exists; thi
 $Installed = $false
 try {
   Write-Host "install (silent, per-user)"
+  $Installed = $true  # before invoking, so finally cleans a partial install
   Invoke-Silent $Installer @("/S") "installer"
-  $Installed = $true
 
   $Entry = @(Get-AppsEntry)
+  foreach ($E in $Entry) {
+    $V = if ($E.PSObject.Properties["DisplayVersion"]) { $E.DisplayVersion } else { "<none>" }
+    Write-Host "Apps entry found: key=$($E.PSChildName) name=$($E.DisplayName) version=$V"
+  }
   if ($Entry.Count -ne 1) { throw "Apps and features: expected one Parwaz entry, found $($Entry.Count)" }
   $Entry = $Entry[0]
-  if ($Entry.DisplayVersion -ne $Version) { throw "Apps and features: version $($Entry.DisplayVersion), expected $Version" }
-  Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
+  $EntryVersion = if ($Entry.PSObject.Properties["DisplayVersion"]) { $Entry.DisplayVersion } else { "<none>" }
+  if ($EntryVersion -ne $Version) { throw "Apps and features: version $EntryVersion, expected $Version" }
+  Write-Host "Apps and features: $($Entry.DisplayName) $EntryVersion"
 
   $Exe = Join-Path $InstallDir $ExeName
   if (-not (Test-Path -LiteralPath $Exe)) {
@@ -98,27 +109,41 @@ try {
   $Shortcut = Get-Shortcut
   if (-not $Shortcut) { throw "no Start menu entry Parwaz.lnk under $($ShortcutDirs -join ' or ')" }
   $Link = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
-  if ($Link.TargetPath -ne $Exe) { throw "the Start menu entry points at '$($Link.TargetPath)', expected '$Exe'" }
-  Write-Host "Start menu: Parwaz -> $($Link.TargetPath)"
+  $Target = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Link.TargetPath))
+  [Runtime.InteropServices.Marshal]::ReleaseComObject($Link) | Out-Null
+  if ($Target -ne [IO.Path]::GetFullPath($Exe)) { throw "the Start menu entry points at '$Target', expected '$Exe'" }
+  Write-Host "Start menu: $Shortcut -> $Target"
 
   Write-Host "uninstall (silent)"
   $Uninstaller = Join-Path $InstallDir "uninstall.exe"
   if (-not (Test-Path -LiteralPath $Uninstaller)) { throw "no uninstall.exe in $InstallDir" }
   Invoke-Silent $Uninstaller @("/S") "uninstaller"
-  $Installed = $false
 
-  # NSIS uninstall can return before file removal finishes; give it a moment.
-  foreach ($i in 1..10) {
-    if (-not (Test-Path -LiteralPath $InstallDir)) { break }
-    Start-Sleep -Seconds 1
+  # NSIS uninstallers copy themselves to %TEMP% and the original exits at
+  # once, so -Wait only waited for the stub. Poll ALL completion conditions
+  # (dir, registry, shortcut) together; deleting the embedded-Python tree
+  # can take a while under AV scanning.
+  $Deadline = (Get-Date).AddSeconds(90)
+  while ((Get-Date) -lt $Deadline) {
+    if (-not (Test-Path -LiteralPath $InstallDir) -and -not (Get-AppsEntry) -and -not (Get-Shortcut)) { break }
+    Start-Sleep -Seconds 2
   }
+  $Installed = $false
   if (Get-AppsEntry) { throw "Apps and features still lists Parwaz after uninstall" }
   if (Get-Shortcut) { throw "the Start menu entry is still there after uninstall" }
   if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
-  $Left = @(Get-Process -Name "python" -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -and $_.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase) })
+  $Left = @(Get-Process -Name "python" -ErrorAction SilentlyContinue | Where-Object {
+    $ProcPath = try { $_.Path } catch { $null }
+    $ProcPath -and $ProcPath.StartsWith($InstallDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+  })
   if ($Left.Count -gt 0) { throw "a brain python.exe from $InstallDir is still running after uninstall" }
   Write-Host "install check: PASS"
+} catch {
+  # ::error:: annotations are visible on the run page without sign-in, so a
+  # failure here is self-identifying even when job logs are not reachable.
+  Write-Host "::error::check-nsis failed: $($_.Exception.Message)"
+  Write-Host $_.ScriptStackTrace
+  throw
 } finally {
   # Best-effort cleanup so a failed check does not poison the runner.
   if ($Installed) {
@@ -129,3 +154,7 @@ try {
     }
   }
 }
+
+# Success path only (a throw above never reaches here): the Actions pwsh
+# wrapper exits with $LASTEXITCODE, so report success explicitly.
+$global:LASTEXITCODE = 0

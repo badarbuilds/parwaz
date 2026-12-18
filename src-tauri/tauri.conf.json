@@ -74,7 +74,7 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "resources/brain": "brain"
+      "resources/brain/": "brain/"
     },
     "targets": [
       "nsis"
@@ -89,6 +89,7 @@
     }
   },
   "identifier": "com.parwaz.app",
+  "mainBinaryName": "Parwaz",
   "productName": "Parwaz",
   "version": "0.1.0"
 }
