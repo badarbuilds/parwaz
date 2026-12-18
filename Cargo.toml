@@ -1,0 +1,47 @@
+# Parwaz — Windows GUI voice-and-screen agent.
+#
+# The three `freefall-*` crates under crates/ are vendored from Freefall
+# (MIT, https://github.com/walidboulanouar/freefall) at commit 2a563a4;
+# see the LICENSE file inside each vendored crate. Crate names are kept
+# unchanged so upstream fixes can be cherry-picked as explicit diffs.
+#
+# Dependencies are pinned exactly (`=x.y.z`), same style as the Freefall
+# clients workspace this was vendored from, and every transitive one is
+# fixed with its checksum in Cargo.lock. Build with `--locked` once the
+# lockfile is committed.
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/core",
+    "crates/windows",
+    "crates/parwaz-session",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Vendored Freefall crates (path dependencies, new relative layout).
+freefall-protocol = { path = "crates/protocol" }
+freefall-client-core = { path = "crates/core" }
+# NOTE: freefall-windows and parwaz-session are workspace members but are
+# deliberately not listed here yet — nothing depends on them in Phase 0
+# and cargo warns on unused workspace dependencies. Add them here when
+# src-tauri wires the session thread in Phase 1.
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+# Plain ws:// to a loopback brain; no TLS stack until a remote brain is supported.
+tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+# The brain owner token and nonces (the owner proof).
+getrandom = "=0.4.4"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
