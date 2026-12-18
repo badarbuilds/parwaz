@@ -28,11 +28,12 @@
        as base does: --require-hashes --no-deps, wheels only, PyPI only, no
        pip config, then the brain offline (--no-build-isolation --no-index)
        from a throwaway build venv holding the same locked set.
-     - TODO(phase0): no lock is vendored yet. Until the brain lane vendors
-       brain-lock-windows.txt (and a lock-vs-pyproject checker like base
-       scripts\dmg_brain.py), this falls back to an UNHASHED install from
-       brain\pyproject.toml and prints a loud warning. Do not ship a public
-       build from the fallback.
+     - The hash lock is vendored at packaging\brain-lock-windows.txt
+       (copied from base scripts\brain-lock-windows.txt; every pin verified
+       against brain\pyproject.toml on 2026-12-18). If the lock is ever
+       missing, this falls back to an UNHASHED install from
+       brain\pyproject.toml (with dependencies) and prints a loud warning.
+       Do not ship a public build from the fallback.
   4. Prunes setuptools / most of pywin32 (same list as base), strips
      direct_url.json and console-script launchers, byte-compiles with
      neutral paths, verifies imports, fails if staged files name this
@@ -188,8 +189,12 @@ if ($LockFile) {
     Remove-Item -LiteralPath $BuildVenv -Recurse -Force -ErrorAction SilentlyContinue
   }
 } else {
-  Write-Warning "TODO(phase0): no brain-lock-windows.txt vendored; installing UNHASHED from brain\pyproject.toml. Vendor the hash lock before any public build."
-  & $HostPython @Common --target $SitePackages $BrainDir
+  Write-Warning "no brain-lock-windows.txt found; installing UNHASHED from brain\pyproject.toml. Restore the hash lock before any public build."
+  # The fallback must NOT inherit --no-deps from $Common: that flag is only
+  # correct in lock mode (deps arrive from the lock). With it, pip installed
+  # the brain alone and the staged tree had zero dependencies (run #1).
+  $Fallback = @($Common | Where-Object { $_ -ne "--no-deps" })
+  & $HostPython @Fallback --target $SitePackages $BrainDir
   if ($LASTEXITCODE -ne 0) { throw "pip install of the brain failed" }
 }
 
@@ -220,10 +225,10 @@ if (Test-Path -LiteralPath (Join-Path $Win32Dir "win32api.pyd")) {
     $Pruned += $Item.Name
   }
 } else {
-  Write-Warning "pywin32 win32\win32api.pyd not present; skipping pywin32 prune (check the brain dependency set)"
+  throw "pywin32 win32\win32api.pyd not present; the brain dependencies did not install"
 }
 Write-Host "left out ($($Pruned.Count)): $($Pruned -join ', ')"
-foreach ($Scripts in @((Join-Path $SitePackages "bin"), (Join-Path $PyDir "Scripts"))) {
+foreach ($Scripts in @((Join-Path $SitePackages "bin"), (Join-Path $SitePackages "Scripts"), (Join-Path $PyDir "Scripts"))) {
   if (Test-Path -LiteralPath $Scripts) { Remove-Item -LiteralPath $Scripts -Recurse -Force }
 }
 Get-ChildItem -LiteralPath $PyDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
@@ -231,12 +236,13 @@ Get-ChildItem -LiteralPath $PyDir -Recurse -Directory -Filter "__pycache__" | Re
 # neutral prefix (-p), unchecked-hash so it stays valid wherever it lands.
 & $Python -I -B -m compileall -f -q -j 0 --invalidation-mode unchecked-hash -s $PyDir -p "brain\python" (Join-Path $PyDir "Lib")
 if ($LASTEXITCODE -ne 0) { throw "compileall failed" }
-& $Python -I -B -c "import freefall, sys; print('brain', freefall.__name__, sys.version)"
+# Import the real surface, not just freefall/__init__.py (a docstring and a
+# version string): a dependency-less stage must fail here, not at runtime.
+& $Python -I -B -c "import freefall.cli, httpx, mcp, msgpack, pydantic, websockets, PIL, mss, sys; print('brain imports ok', sys.version)"
 if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
-# What mcp needs of the pruned pywin32. Soft in Phase 0 (see prune note);
-# make it a hard failure once the lock is vendored, as in base.
+# What mcp needs of the pruned pywin32 (hard failure, as in base).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
-if ($LASTEXITCODE -ne 0) { Write-Warning "pywin32/mcp import check failed (hard failure once the hash lock is vendored)" }
+if ($LASTEXITCODE -ne 0) { throw "the pruned pywin32/mcp import check failed" }
 # Nothing staged may name this checkout or the stage folder.
 $Needles = @($App, $OutDir) | ForEach-Object { $_; $_.Replace('\', '/') } | Select-Object -Unique
 $Hits = @(Get-ChildItem -LiteralPath $OutDir -Recurse -File | Select-String -SimpleMatch -Pattern $Needles -List)
@@ -251,3 +257,7 @@ $Unsigned = @(Get-ChildItem -LiteralPath $OutDir -Recurse -File | Where-Object $
 Write-Host "not signed ($($Unsigned.Count)):"
 $Unsigned | ForEach-Object { Write-Host "  $($_.FullName.Substring($OutDir.Length + 1))" }
 Write-Host "staged brain at $OutDir"
+# The GitHub Actions pwsh wrapper exits with $LASTEXITCODE; cmdlets above do
+# not reset it, so a soft native failure earlier would fail a good stage
+# (run #1). Every hard check has thrown by now: report success explicitly.
+$global:LASTEXITCODE = 0
