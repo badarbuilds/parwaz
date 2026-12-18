@@ -995,8 +995,17 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        # Consented fallback chain only behind the configured primary: a
+        # caller-chosen provider (egress-checked) or an instant-command
+        # model object never silently gains other companies behind it.
+        fallbacks = []
+        if model is None and (provider is None or provider == cfg.provider):
+            from ..providers.fallback import fallback_factories
+
+            fallbacks = fallback_factories(cfg)
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
+            fallback_providers=fallbacks,
             decider=decision,
             ring=self.ring,
             executor=sink,

@@ -1,6 +1,6 @@
 [package]
 name = "parwaz-session"
-description = "Parwaz session boundary: GUI command / session event channels and the dedicated session-thread handle. OS-neutral, no Tauri dependency."
+description = "Parwaz session boundary and engine: GUI command / session event channels, the dedicated session thread driving freefall-client-core, fast-path parsing, voice-route pick. No Tauri dependency."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,3 +9,6 @@ publish.workspace = true
 
 [dependencies]
 freefall-protocol.workspace = true
+freefall-client-core.workspace = true
+# Brain spawn (OS-neutral) + real Windows backends under cfg(windows).
+freefall-windows.workspace = true

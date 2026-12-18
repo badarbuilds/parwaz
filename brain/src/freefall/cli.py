@@ -95,6 +95,8 @@ def _config_from_args(args) -> Config:
         "display": getattr(args, "display", None),
         "stt": getattr(args, "stt", None),
         "stt_language": getattr(args, "stt_language", None),
+        "tts": getattr(args, "tts", None),
+        "tts_voice": getattr(args, "tts_voice", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
     }
@@ -992,8 +994,13 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
+    from .providers.fallback import fallback_factories
+
     brain = Brain(
         provider=provider,
+        # Consented fallback chain behind the configured primary (empty
+        # unless provider_fallback_consent grants a company).
+        fallback_providers=fallback_factories(cfg),
         decider=decider,
         ring=ring,
         executor=executor,
@@ -1483,10 +1490,16 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",
-        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or parakeet:v3 or "
-        "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
+        help="speech-to-text spec, e.g. groq:whisper-large-v3-turbo (default), gemini:gemini-3.5-flash-lite, "
+        "deepseek:asr, or parakeet:v3 or whisper-local to keep the audio on this computer",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    r.add_argument(
+        "--tts",
+        help="spoken replies, off by default: sapi (offline Windows voice), edge:<voice> "
+        "(optional edge-tts package), openai:<model>",
+    )
+    r.add_argument("--tts-voice", metavar="NAME", help="voice for the --tts route")
     mode = r.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")
@@ -1553,7 +1566,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve", help="listen for v1 app sessions")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
-    for key in ("provider", "decider", "stt", "config"):
+    for key in ("provider", "decider", "stt", "tts", "tts-voice", "config"):
         serve.add_argument("--" + key)
     serve.add_argument(
         "--app-provider",
@@ -1709,6 +1722,19 @@ def serve_notes(cfg: Config) -> list[str]:
         cfg.decider = "local"
     if (
         not _vendor_has_key(cfg, cfg.stt)
+        and "stt" not in cfg.named
+        and _key_vendor(cfg.provider) == "gemini"
+        and _vendor_has_key(cfg, cfg.provider)
+    ):
+        # Parwaz default pairing: the planner is Gemini and its key is set,
+        # but the default Groq Whisper has no key. Voice goes to Google,
+        # which already receives the screenshots — never to a company the
+        # app did not name. Only for the unnamed default stt: a speech
+        # service the user picked is never silently replaced.
+        notes.append(f"speech-to-text {cfg.stt} has no key, using gemini:gemini-3.5-flash-lite (the planner's key)")
+        cfg.stt = "gemini:gemini-3.5-flash-lite"
+    if (
+        not _vendor_has_key(cfg, cfg.stt)
         and _key_vendor(cfg.provider) == "deepseek"
         and _vendor_has_key(cfg, cfg.provider)
     ):
@@ -1765,6 +1791,15 @@ def serve_notes(cfg: Config) -> list[str]:
             notes.append(f"speech-to-text {cfg.stt} is refused: {exc}")
     if cfg.stt_language:
         notes.append(f"spoken language: {language_name(cfg.stt_language)} ({cfg.stt_language})")
+    # Consented fallback chain + spoken replies, named in the log so a
+    # switch mid-task is never a surprise company.
+    from .providers.fallback import fallback_specs
+
+    fallbacks = fallback_specs(cfg)
+    if fallbacks:
+        notes.append(f"provider fallbacks (consented): {' -> '.join(fallbacks)}")
+    if split_spec(cfg.tts or "off")[0] not in ("", "off"):
+        notes.append(f"spoken replies: {cfg.tts}" + (f" voice {cfg.tts_voice}" if cfg.tts_voice else ""))
     return notes
 
 

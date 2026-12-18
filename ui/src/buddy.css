@@ -109,6 +109,82 @@
 .buddy-pill { margin-top: 6px; }
 .buddy-pill[hidden] { display: none; }
 
-@media (prefers-reduced-motion: reduce) {
-  .buddy-rig, .buddy .eyes-wrap, .buddy-rings span { animation: none !important; }
+/* Press / drag poses (companion click + drag feedback, instant) */
+.buddy.pressed .buddy-rig { animation: buddy-press 0.32s var(--ease-pop) 1; }
+@keyframes buddy-press { 0% { transform: scale(1, 1); } 40% { transform: scale(1.07, 0.9); } 100% { transform: scale(1, 1); } }
+.buddy.dragging { cursor: grabbing !important; }
+.buddy.dragging .buddy-rig { animation: buddy-drag 0.5s var(--ease) infinite alternate; }
+@keyframes buddy-drag { from { transform: rotate(-4deg) scale(1.03); } to { transform: rotate(4deg) scale(1.03); } }
+.buddy.dragging .wing-l { transform: rotate(125deg); }
+.buddy.dragging .wing-r { transform: rotate(-125deg); }
+.buddy.dragging .happy-eye { opacity: 1; }
+.buddy.dragging .eyes-wrap { opacity: 0; animation: none; }
+
+/* ---------- Companion overlay: truly transparent, no box ----------
+   Badar's PC test: a visible box around the buddy, clipping it mid-jump.
+   The overlay must paint NOTHING except buddy/bubble/pill: no background
+   on html/body/#app/view (a global theme background must never leak in —
+   hence !important here plus inline styles set in views/companion.ts),
+   no border/shadow/outline, and no overflow clipping on any ancestor so
+   hop/spin/stretch transforms render fully. Window-side, tauri.conf.json
+   must keep: transparent:true, decorations:false, shadow:false,
+   alwaysOnTop:true, skipTaskbar:true, focusable:false. */
+html:has(body.view-companion),
+body.view-companion,
+body.view-companion #app,
+body.view-companion .companion-view {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  outline: none !important;
 }
+body.view-companion .companion-view,
+body.view-companion .buddy-wrap,
+body.view-companion .buddy { overflow: visible !important; }
+
+/* ---------- Companion overlay geometry ----------
+   GEOMETRY CONTRACT with src-tauri/src/lib.rs (buddy_hit_rect_logical)
+   and views/companion.ts — keep all three in sync:
+   buddy 88x88 logical px, horizontally centred, buddy bottom edge 36px
+   above the window bottom (24px pill + 6px gap + 6px padding, reserved
+   always so the buddy never jumps when the pill shows/hides).
+   Recommended window: 208x240 — padding around the 88px buddy is
+   60px each side and 116px above (bubble ~74px + hop), so the largest
+   antic excursions (hop −13px, peek +14px, wave wing, listening rings
+   −14px inset scaled 1.12) stay far inside the window and never clip. */
+.companion-view { position: relative; }
+.companion-view .buddy-wrap {
+  position: absolute; left: 50%; bottom: 6px; transform: translateX(-50%);
+  padding-bottom: 30px; /* pill reserve: 24px pill + 6px gap */
+}
+.companion-view .buddy {
+  cursor: grab; touch-action: none;
+  user-select: none; -webkit-user-select: none;
+  -webkit-user-drag: none;
+}
+.companion-view .buddy svg { pointer-events: none; }
+.companion-view .buddy-bubble {
+  /* No floating shadow here: --shadow-floating (32px blur) paints a
+     visible box right up to the transparent window's edges and clips
+     there — exactly the artifact from Badar's PC test. A hairline
+     border alone reads fine on the desktop. */
+  max-width: 176px; padding: 8px 11px; font-size: 13px; line-height: 1.35;
+  pointer-events: none; text-align: center; box-shadow: none;
+}
+.companion-view .buddy-pill {
+  position: absolute; bottom: 0; left: 50%; transform: translateX(-50%);
+  margin-top: 0; pointer-events: none; white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .buddy-rig, .buddy .eyes-wrap, .buddy-rings span,
+  .buddy.pressed .buddy-rig, .buddy.dragging .buddy-rig,
+  .buddy[class*="antic-"] .buddy-rig, .buddy[class*="antic-"] .wing-l,
+  .buddy[class*="antic-"] .wing-r, .buddy.giggle .buddy-rig {
+    animation: none !important;
+  }
+  .buddy .pupils, .buddy .head-tilt { transition: none !important; }
+}
+
+/* Selected-buddy SVG host (buddies.ts rig inside the Buddy wrapper). */
+.buddy .buddy-svg { display: block; line-height: 0; }

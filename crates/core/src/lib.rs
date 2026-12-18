@@ -7,6 +7,7 @@
 //! backends behind the traits in [`backend`].
 
 pub mod backend;
+pub mod brain_env;
 pub mod consent;
 pub mod disclosure;
 pub mod fakes;
@@ -22,4 +23,5 @@ pub mod safety;
 pub mod session;
 pub mod transport;
 
-pub use session::{Client, ClientConfig};
+pub use brain_env::BrainSpawnEnv;
+pub use session::{Client, ClientConfig, PendingConfirm};

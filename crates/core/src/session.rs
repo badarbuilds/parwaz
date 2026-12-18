@@ -85,6 +85,38 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Longest a parked confirmation may wait, whatever countdown the brain
+/// asked for: a confirmation is a human decision, not a lease, and an
+/// unbounded (or non-finite) countdown must never park one forever.
+pub const MAX_CONFIRM_COUNTDOWN: Duration = Duration::from_secs(3600);
+
+/// A `confirm.request` parked by [`ConfirmPolicy::Ask`] until the UI
+/// answers, the countdown expires, or the session stops — the last two
+/// deny. The session loop shows `request.summary` on its confirmation
+/// card and answers with [`Client::reply_confirm`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingConfirm {
+    pub request: ConfirmRequest,
+    /// When the countdown runs out; at/after this instant the request
+    /// is denied even if the UI then tries to approve it.
+    pub deadline: Instant,
+}
+
+impl PendingConfirm {
+    pub fn confirm_id(&self) -> &str {
+        &self.request.confirm_id
+    }
+
+    /// Time left to answer; zero once expired.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -139,6 +171,8 @@ pub struct Client<T: Transport> {
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
+    /// Confirmations parked by `ConfirmPolicy::Ask`, oldest first.
+    pending_confirms: Vec<PendingConfirm>,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
@@ -173,6 +207,7 @@ impl<T: Transport> Client<T> {
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
+            pending_confirms: Vec::new(),
             stopped: false,
             monitor: None,
             log: Vec::new(),
@@ -392,12 +427,24 @@ impl<T: Transport> Client<T> {
 
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
+    ///
+    /// Parked confirmations are part of the clock: an expired one is
+    /// denied before waiting, and the wait is capped at the nearest
+    /// confirmation deadline so expiry denies on time even when the
+    /// brain sends nothing.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.expire_pending_confirms()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
-        let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        let mut timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        if let Some(deadline) = self.pending_confirms.iter().map(|p| p.deadline).min() {
+            timeout = timeout.min(left(deadline));
+        }
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            None => {
+                self.expire_pending_confirms()?;
+                return self.run_queue().map(|_| None);
+            }
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
@@ -426,17 +473,7 @@ impl<T: Transport> Client<T> {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
-            BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
-            }
+            BrainEvent::ConfirmRequest(r) => self.on_confirm_request(r)?,
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
@@ -463,6 +500,107 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    fn on_confirm_request(&mut self, r: &ConfirmRequest) -> Result<(), String> {
+        // Fail closed in every doubt: a stopped session, a duplicate id
+        // (the parked original keeps its own deadline and answer), and a
+        // non-positive or non-finite countdown all deny at once instead
+        // of parking a request nobody can safely answer.
+        let countdown = Duration::try_from_secs_f64(r.countdown_s)
+            .ok()
+            .filter(|d| !d.is_zero())
+            .map(|d| d.min(MAX_CONFIRM_COUNTDOWN));
+        match (self.cfg.confirm, self.stopped, countdown) {
+            (ConfirmPolicy::Ask, false, Some(countdown))
+                if !self.pending_confirms.iter().any(|p| p.confirm_id() == r.confirm_id) =>
+            {
+                self.log.push(format!("confirm pending: {}", r.summary));
+                self.pending_confirms.push(PendingConfirm {
+                    request: r.clone(),
+                    deadline: Instant::now() + countdown,
+                });
+                Ok(())
+            }
+            (ConfirmPolicy::Approve, false, _) => self.send_confirm_reply(&r.confirm_id, true, &r.summary),
+            _ => self.send_confirm_reply(&r.confirm_id, false, &r.summary),
+        }
+    }
+
+    fn send_confirm_reply(&mut self, confirm_id: &str, approved: bool, summary: &str) -> Result<(), String> {
+        self.log.push(format!("confirm {approved:?}: {summary}"));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
+    }
+
+    /// The oldest parked confirmation, for the UI's confirmation card.
+    /// `pump` also returns the `ConfirmRequest` event itself when it
+    /// arrives; this is how the loop re-reads what is still unanswered
+    /// (e.g. after a redraw) and how long is left.
+    pub fn pending_confirm(&self) -> Option<&PendingConfirm> {
+        self.pending_confirms.first()
+    }
+
+    /// Every parked confirmation, oldest first. Normally at most one;
+    /// the brain is not trusted to keep it that way.
+    pub fn pending_confirms(&self) -> &[PendingConfirm] {
+        &self.pending_confirms
+    }
+
+    /// Answer a parked confirmation from the UI. Returns the answer
+    /// actually sent: an approval that arrives at/after the deadline,
+    /// or after a stop, is sent as a denial (`Ok(false)`), never as an
+    /// approval. An unknown or already-answered id is an error and
+    /// sends nothing.
+    pub fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<bool, String> {
+        let Some(index) = self.pending_confirms.iter().position(|p| p.confirm_id() == confirm_id) else {
+            return Err(format!("no pending confirmation {confirm_id}"));
+        };
+        let pending = self.pending_confirms.remove(index);
+        let approved = approved && !self.stopped && !pending.expired();
+        self.send_confirm_reply(confirm_id, approved, &pending.request.summary)?;
+        Ok(approved)
+    }
+
+    /// Deny every parked confirmation whose countdown has run out.
+    /// Returns how many were denied. `pump` and `poll_user` already
+    /// call this, so a session loop only needs it directly if it waits
+    /// somewhere else; calling it extra times is harmless.
+    pub fn expire_pending_confirms(&mut self) -> Result<usize, String> {
+        let (expired, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.pending_confirms).into_iter().partition(|p| p.expired());
+        self.pending_confirms = kept;
+        let mut first_error = None;
+        for pending in &expired {
+            if let Err(e) = self.send_confirm_reply(pending.confirm_id(), false, &pending.request.summary) {
+                first_error.get_or_insert(e);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(expired.len()),
+        }
+    }
+
+    /// Deny every parked confirmation (stop paths). All are attempted
+    /// even if one send fails; the first error is returned.
+    fn deny_pending_confirms(&mut self) -> Result<(), String> {
+        let pending = std::mem::take(&mut self.pending_confirms);
+        let mut first_error = None;
+        for p in &pending {
+            if let Err(e) = self.send_confirm_reply(p.confirm_id(), false, &p.request.summary) {
+                first_error.get_or_insert(e);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Run queued commands up to a `wait` that is not over, and send their
@@ -614,6 +752,8 @@ impl<T: Transport> Client<T> {
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
+        // A loop that only polls (no pump) still denies on expiry.
+        self.expire_pending_confirms()?;
         let events = match self.monitor.as_mut() {
             Some(m) => m(),
             None => return Ok(Decision::Ignore),
@@ -727,14 +867,42 @@ impl<T: Transport> Client<T> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
-        let scope = match d {
-            Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
-            Decision::KillAll => {
-                self.stopped = true;
-                NackScope::Escape
+        match d {
+            Decision::Ignore => Ok(d),
+            Decision::Interrupt => {
+                self.interrupt(NackScope::UserInput, false)?;
+                Ok(d)
             }
-        };
+            Decision::KillAll => {
+                self.interrupt(NackScope::Escape, true)?;
+                Ok(d)
+            }
+        }
+    }
+
+    /// The GUI Stop button / tray Quit: the same KillAll semantics as
+    /// Esc twice, without needing the OS monitor to see the keypress
+    /// (it cannot while an elevated window has focus). Parked
+    /// confirmations are denied, held input is released, queued
+    /// commands are NACKed and never run, and the session is stopped
+    /// for good — the next task starts a new session. Idempotent:
+    /// stopping an already-stopped session only re-denies anything
+    /// still parked (normally nothing) and succeeds.
+    pub fn stop_by_user(&mut self) -> Result<(), String> {
+        self.arbiter.kill.trigger("Stopped by the user");
+        self.interrupt(NackScope::Escape, true)
+    }
+
+    /// Shared takeover/stop path. State is settled (stopped flag,
+    /// parked confirmations cleared, queue drained, input released)
+    /// before anything is sent, so a dead transport cannot leave the
+    /// session half-stopped; send failures are reported after every
+    /// send has been attempted.
+    fn interrupt(&mut self, scope: NackScope, kill: bool) -> Result<(), String> {
+        if kill {
+            self.stopped = true;
+        }
+        let mut first_error = self.deny_pending_confirms().err();
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -751,9 +919,16 @@ impl<T: Transport> Client<T> {
             cmd_ids,
             released,
         };
-        self.send(ev::INPUT_NACK, &nack)?;
-        self.send_results()?;
-        Ok(d)
+        if let Err(e) = self.send(ev::INPUT_NACK, &nack) {
+            first_error.get_or_insert(e);
+        }
+        if let Err(e) = self.send_results() {
+            first_error.get_or_insert(e);
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the
@@ -806,5 +981,145 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    mod confirm_and_stop {
+        use super::*;
+        use crate::fakes;
+        use crate::transport::{MemTransport, mem_pair};
+        use serde_json::Value;
+
+        fn ask_session() -> (Client<MemTransport>, MemTransport) {
+            let (client_end, mut brain) = mem_pair();
+            let (backends, _handles) = fakes::backends(None);
+            let mut cfg = ClientConfig::new("parwaz-test/0.1");
+            cfg.confirm = ConfirmPolicy::Ask;
+            let mut client = Client::new(cfg, client_end, backends);
+            brain
+                .send_text(encode(
+                    ev::SESSION_CREATED,
+                    Some("s_1"),
+                    0.0,
+                    1,
+                    &json!({"session": "s_1", "brain": "test"}),
+                ))
+                .unwrap();
+            client.start(Duration::from_secs(1)).unwrap();
+            let _create = next(&mut brain);
+            (client, brain)
+        }
+
+        fn next(brain: &mut MemTransport) -> (String, Value) {
+            match brain.recv(Duration::from_secs(1)).unwrap().expect("client sent nothing") {
+                Incoming::Text(t) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    (v["type"].as_str().unwrap().to_string(), v["data"].clone())
+                }
+                _ => panic!("expected a text envelope"),
+            }
+        }
+
+        fn idle(brain: &mut MemTransport) -> bool {
+            brain.recv(Duration::from_millis(30)).unwrap().is_none()
+        }
+
+        fn request(brain: &mut MemTransport, client: &mut Client<MemTransport>, id: &str, countdown_s: f64) {
+            brain
+                .send_text(encode(
+                    ev::CONFIRM_REQUEST,
+                    Some("s_1"),
+                    1.0,
+                    2,
+                    &json!({"confirm_id": id, "summary": "send it", "countdown_s": countdown_s}),
+                ))
+                .unwrap();
+            let event = client.pump(Duration::from_secs(1)).unwrap();
+            assert!(matches!(event, Some(BrainEvent::ConfirmRequest(_))));
+        }
+
+        #[test]
+        fn ask_parks_until_the_ui_answers() {
+            let (mut client, mut brain) = ask_session();
+            request(&mut brain, &mut client, "k1", 60.0);
+            assert!(idle(&mut brain), "parked: no reply before the UI answers");
+            let pending = client.pending_confirm().expect("one parked");
+            assert_eq!(pending.confirm_id(), "k1");
+            assert_eq!(pending.request.summary, "send it");
+            assert!(pending.remaining() > Duration::from_secs(50));
+            assert!(client.reply_confirm("k1", true).unwrap());
+            assert_eq!(
+                next(&mut brain),
+                (ev::CONFIRM_REPLY.into(), json!({"confirm_id": "k1", "approved": true}))
+            );
+            assert!(client.pending_confirm().is_none());
+            assert!(client.reply_confirm("k1", true).is_err(), "already answered");
+            assert!(idle(&mut brain), "an unknown id sends nothing");
+        }
+
+        #[test]
+        fn ui_deny_and_bad_countdowns_deny() {
+            let (mut client, mut brain) = ask_session();
+            request(&mut brain, &mut client, "k1", 60.0);
+            assert!(!client.reply_confirm("k1", false).unwrap());
+            assert_eq!(next(&mut brain).1, json!({"confirm_id": "k1", "approved": false}));
+            // Zero, negative and non-finite countdowns never park.
+            for (id, countdown) in [("k2", 0.0), ("k3", -5.0)] {
+                request(&mut brain, &mut client, id, countdown);
+                assert!(client.pending_confirm().is_none());
+                assert_eq!(next(&mut brain).1, json!({"confirm_id": id, "approved": false}));
+            }
+            // A duplicate id denies the newcomer; the original stays parked.
+            request(&mut brain, &mut client, "k4", 60.0);
+            request(&mut brain, &mut client, "k4", 60.0);
+            assert_eq!(next(&mut brain).1, json!({"confirm_id": "k4", "approved": false}));
+            assert_eq!(client.pending_confirms().len(), 1);
+            assert!(client.reply_confirm("k4", true).unwrap());
+            assert_eq!(next(&mut brain).1["approved"], json!(true));
+        }
+
+        #[test]
+        fn countdown_expiry_denies_without_any_brain_message() {
+            let (mut client, mut brain) = ask_session();
+            request(&mut brain, &mut client, "k1", 0.05);
+            // pump's wait is capped at the deadline, so this returns
+            // after expiry with the denial already sent.
+            assert!(client.pump(Duration::from_secs(5)).unwrap().is_none());
+            assert!(client.pending_confirm().is_none());
+            assert_eq!(
+                next(&mut brain),
+                (ev::CONFIRM_REPLY.into(), json!({"confirm_id": "k1", "approved": false}))
+            );
+        }
+
+        #[test]
+        fn a_late_approval_is_sent_as_a_denial() {
+            let (mut client, mut brain) = ask_session();
+            request(&mut brain, &mut client, "k1", 0.03);
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(!client.reply_confirm("k1", true).unwrap(), "too late to approve");
+            assert_eq!(next(&mut brain).1, json!({"confirm_id": "k1", "approved": false}));
+        }
+
+        #[test]
+        fn stop_by_user_denies_pending_and_stops_for_good() {
+            let (mut client, mut brain) = ask_session();
+            request(&mut brain, &mut client, "k1", 60.0);
+            client.stop_by_user().unwrap();
+            assert!(client.stopped());
+            assert!(client.pending_confirm().is_none());
+            assert_eq!(
+                next(&mut brain),
+                (ev::CONFIRM_REPLY.into(), json!({"confirm_id": "k1", "approved": false}))
+            );
+            assert_eq!(next(&mut brain).0, ev::INPUT_NACK);
+            // Idempotent, and a confirmation arriving after the stop
+            // denies at once instead of parking.
+            client.stop_by_user().unwrap();
+            assert_eq!(next(&mut brain).0, ev::INPUT_NACK);
+            request(&mut brain, &mut client, "k2", 60.0);
+            assert!(client.pending_confirm().is_none());
+            assert_eq!(next(&mut brain).1, json!({"confirm_id": "k2", "approved": false}));
+            assert!(!client.capture_once().unwrap(), "stopped sessions capture nothing");
+        }
     }
 }

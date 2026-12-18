@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-from ..config import Config, _is_loopback, split_spec
+from ..config import Config, _is_loopback, consented_fallbacks, split_spec
 
 # Deciders that never call out: the offline keyword check and the test fake.
 OFFLINE_DECIDERS = frozenset({"local", "heuristic", "none", "fake"})
@@ -117,6 +117,14 @@ def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt parakeet:
             "or set stt to choose a hosted one"
         )
         cfg.stt = "off"
+    # Spoken replies: off/sapi/fake stay on this computer; a hosted TTS the
+    # user did not name is turned off (say lines can quote the screen).
+    if "tts" not in cfg.named and split_spec(cfg.tts or "off")[0] not in ("off", "sapi", "fake"):
+        notes.append(
+            f"{why}, so spoken replies do not send say lines to {cfg.tts}: "
+            "set tts to choose a hosted voice, or tts = \"sapi\" for the Windows voice"
+        )
+        cfg.tts = "off"
     return notes
 
 
@@ -131,12 +139,14 @@ def _same(spec: str, allowed: str) -> bool:
 
 
 def configured(kind: str, cfg: Config) -> list[str]:
-    """The specs the user chose for `kind`: provider, decider or live provider."""
+    """The specs the user chose for `kind`: provider, decider or live provider.
+    Consented fallback specs count as chosen (the user granted that company
+    in provider_fallback_consent); unconsented chain entries never do."""
     if kind == "decider":
         return [cfg.decider, *cfg.allowed_deciders]
     if kind == "live provider":
         return [cfg.live_provider, *cfg.allowed_providers]
-    return [cfg.provider, *cfg.allowed_providers]
+    return [cfg.provider, *cfg.allowed_providers, *consented_fallbacks(cfg)]
 
 
 def check(kind: str, spec: object, cfg: Config) -> str:

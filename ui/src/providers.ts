@@ -21,6 +21,8 @@ export interface Provider {
   keyEnv: string;
   keyRequired: boolean;
   recommended: boolean;
+  group: 'free' | 'trial' | 'paid' | 'local';
+  badges: string[]; // extra catalog badges, e.g. "No card", "Account ID required"
 }
 
 // Built-in fallback (verified free vision providers per PLAN synthesis;
@@ -32,7 +34,7 @@ const FALLBACK: Provider[] = [
     getKeyUrl: 'https://aistudio.google.com/apikey',
     quotaNote: 'Generous free tier for everyday tasks.',
     privacyNote: 'Free-tier requests may be used to improve Google models. Your screen is sent to Google while a task runs.',
-    keyEnv: 'GEMINI_API_KEY', keyRequired: true, recommended: true,
+    keyEnv: 'GEMINI_API_KEY', keyRequired: true, recommended: true, group: 'free', badges: [],
   },
   {
     id: 'groq', name: 'Groq', vendor: 'groq', free: true, vision: true, local: false,
@@ -40,7 +42,7 @@ const FALLBACK: Provider[] = [
     getKeyUrl: 'https://console.groq.com/keys',
     quotaNote: 'Free tier with daily request limits.',
     privacyNote: 'Your screen is sent to Groq while a task runs.',
-    keyEnv: 'GROQ_API_KEY', keyRequired: true, recommended: false,
+    keyEnv: 'GROQ_API_KEY', keyRequired: true, recommended: false, group: 'free', badges: [],
   },
   {
     id: 'openrouter', name: 'OpenRouter', vendor: 'openrouter', free: true, vision: true, local: false,
@@ -48,7 +50,7 @@ const FALLBACK: Provider[] = [
     getKeyUrl: 'https://openrouter.ai/keys',
     quotaNote: 'Free models are rate-limited; paid models need credit.',
     privacyNote: 'Requests route through OpenRouter to the model company you pick.',
-    keyEnv: 'OPENROUTER_API_KEY', keyRequired: true, recommended: false,
+    keyEnv: 'OPENROUTER_API_KEY', keyRequired: true, recommended: false, group: 'free', badges: [],
   },
   {
     id: 'cloudflare', name: 'Cloudflare Workers AI', vendor: 'cloudflare', free: true, vision: true, local: false,
@@ -56,7 +58,7 @@ const FALLBACK: Provider[] = [
     getKeyUrl: 'https://dash.cloudflare.com/profile/api-tokens',
     quotaNote: 'Free daily allowance on the Workers plan.',
     privacyNote: 'Your screen is sent to Cloudflare while a task runs.',
-    keyEnv: 'CLOUDFLARE_API_TOKEN', keyRequired: true, recommended: false,
+    keyEnv: 'CLOUDFLARE_API_TOKEN', keyRequired: true, recommended: false, group: 'free', badges: [],
   },
   {
     id: 'sambanova', name: 'SambaNova', vendor: 'sambanova', free: true, vision: true, local: false,
@@ -64,7 +66,7 @@ const FALLBACK: Provider[] = [
     getKeyUrl: 'https://cloud.sambanova.ai/apis',
     quotaNote: 'Free tier with rate limits.',
     privacyNote: 'Your screen is sent to SambaNova while a task runs.',
-    keyEnv: 'SAMBANOVA_API_KEY', keyRequired: true, recommended: false,
+    keyEnv: 'SAMBANOVA_API_KEY', keyRequired: true, recommended: false, group: 'free', badges: [],
   },
   {
     id: 'ollama', name: 'Ollama (on this PC)', vendor: 'ollama', free: true, vision: true, local: true,
@@ -72,7 +74,7 @@ const FALLBACK: Provider[] = [
     getKeyUrl: '',
     quotaNote: 'Runs locally. No quota, needs a vision model downloaded.',
     privacyNote: 'Nothing leaves this computer.',
-    keyEnv: '', keyRequired: false, recommended: false,
+    keyEnv: '', keyRequired: false, recommended: false, group: 'local', badges: [],
   },
   {
     id: 'demo', name: 'Demo (offline)', vendor: 'fake', free: true, vision: false, local: true,
@@ -80,7 +82,7 @@ const FALLBACK: Provider[] = [
     getKeyUrl: '',
     quotaNote: 'Scripted dry-run demo. No key, nothing captured.',
     privacyNote: 'Nothing leaves this computer.',
-    keyEnv: '', keyRequired: false, recommended: false,
+    keyEnv: '', keyRequired: false, recommended: false, group: 'local', badges: [],
   },
 ];
 
@@ -119,6 +121,8 @@ function normalize(raw: unknown): Provider[] {
     const badges = Array.isArray(r.badges) ? r.badges.filter((b): b is string => typeof b === 'string') : [];
     const freeStatus = str(r, 'freeStatus', 'free_status');
     const group = str(r, 'group');
+    const groupNorm: Provider['group'] =
+      group === 'trial' || group === 'paid' || group === 'local' ? group : 'free';
     const modelVision = modelsRaw.some(
       (m) => m !== null && typeof m === 'object' && (m as Raw).vision === true,
     );
@@ -139,6 +143,8 @@ function normalize(raw: unknown): Provider[] {
       keyEnv: str(r, 'keyEnv', 'key_env', 'envVar', 'apiKeyEnv', 'keyEnvVar'),
       keyRequired: typeof r.keyRequired === 'boolean' ? r.keyRequired : group !== 'local',
       recommended: bool(r, 'recommended', 'isDefault', 'default') || badges.includes('Recommended') || id === 'gemini',
+      group: groupNorm,
+      badges,
     });
   }
   return out;

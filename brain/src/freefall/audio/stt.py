@@ -1,7 +1,10 @@
 """Pluggable speech-to-text. Specs:
 
+  groq:<model>            Groq Whisper (Parwaz default: groq:whisper-large-v3-turbo,
+                          free tier; key from GROQ_API_KEY, base URL from
+                          config.DEFAULT_BASE_URLS). Any OpenAI-compatible
+                          transcription endpoint works the same way via base_urls.
   openai:<model>          OpenAI /v1/audio/transcriptions (e.g. gpt-4o-mini-transcribe)
-  groq:<model>            any OpenAI-compatible transcription endpoint via base_urls
   gemini:<model>          Google Gemini generateContent with inline WAV audio
   whisper-local[:<model>] a Whisper server on this Mac (whisper.cpp or faster-whisper),
                           loopback only: the audio never leaves the machine (README: Voice that stays on your Mac)
@@ -15,6 +18,17 @@
 `stt_language` (config, `--stt-language`) is an ISO 639-1 code such as "es"
 sent as the transcription `language` (Gemini: named in its prompt); empty
 means the service detects it.
+
+Push-to-talk interface for session/UI (server/session.py is the reference
+caller): the client streams 16-bit mono PCM (session: 24 kHz, kind-2 media
+frames) while the talk key is held and ends the utterance on release; the
+brain calls `await make_stt(cfg.stt, cfg).transcribe(pcm, rate)` (or the
+`transcribe_pcm` helper below) and gets back the transcript string, ""
+for no speech. Errors: MissingSTTKey (no key for the named vendor —
+Settings must collect it), SpeechOff (hosted STT not named under
+--only-named-hosted / a local planner), AudioTooLong, LocalSpeechError.
+Audio leaves the computer only for a hosted spec the user named; a key in
+the environment alone never routes voice anywhere.
 """
 
 from __future__ import annotations
@@ -34,6 +48,11 @@ from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
+# Parwaz hosted STT defaults (research/02-providers.md §2.2/§4): Groq
+# Whisper free tier first; Gemini audio reuses the default planner's key.
+GROQ_STT_SPEC = "groq:whisper-large-v3-turbo"
+GEMINI_STT_SPEC = "gemini:gemini-3.5-flash-lite"
+
 LOCAL_VENDOR = "whisper-local"
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
 LOCAL_DEFAULT_MODEL = "whisper-1"  # whisper.cpp ignores the name; faster-whisper servers want a real one
@@ -46,6 +65,7 @@ LANGUAGES = {
     "de": "German",
     "pt": "Portuguese",
     "ar": "Arabic",
+    "ur": "Urdu",
     "hi": "Hindi",
     "zh": "Chinese",
     "ja": "Japanese",
@@ -434,3 +454,11 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor == "gemini":
         return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"), language)
     raise ValueError(f"unknown STT {spec!r}")
+
+
+async def transcribe_pcm(config: Config, pcm: bytes, rate: int, spec: str | None = None) -> str:
+    """Push-to-talk audio in -> transcript out, through the configured STT
+    (`config.stt`, or `spec`). `pcm` is 16-bit mono PCM at `rate` Hz
+    (the session protocol uses 24000). Returns "" for no speech; raises
+    MissingSTTKey / SpeechOff / AudioTooLong as make_stt's backends do."""
+    return await make_stt(spec or config.stt, config).transcribe(pcm, rate)

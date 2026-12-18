@@ -1,13 +1,20 @@
 /* Parwaz design tokens — the ONE design system (ui-spec §10, reconciled with
    Phase 0 direction: white/off-white surfaces, near-black text, one restrained
    accent, hairline borders, no gradients, no glow).
-   Every surface composes from these tokens only; no ad-hoc colors. */
+   Every surface composes from these tokens only; no ad-hoc colors.
+
+   THEME CONTRACT (all windows): the theme is the `data-theme` attribute on
+   <html> — "light" (the default) or "dark". store.ts sets it from the saved
+   setting on import and keeps every window in sync. CSS must key off
+   [data-theme="dark"] only; do NOT use prefers-color-scheme, or a dark
+   Windows theme would force dark with no way back to light (Phase 0 bug). */
 :root {
-  /* Color */
-  --bg: #f7f7f5;
+  color-scheme: light;
+  /* Color — light theme (default): white background, black primary */
+  --bg: #ffffff;
   --surface: #ffffff;
-  --surface-sunken: #f0f0ee;
-  --surface-hover: #f4f4f2;
+  --surface-sunken: #f5f5f4;
+  --surface-hover: #f0f0ef;
   --ink: #16181d;
   --ink-2: #5a606c;
   --ink-3: #8c919c;
@@ -24,7 +31,7 @@
   --danger-soft: rgba(217, 45, 78, 0.09);
   --ok: #178a5c;
   --ok-soft: rgba(31, 169, 113, 0.12);
-  --focus: #2f6fed;
+  --focus: #16181d;           /* near-black focus ring; no blue accent */
 
   /* Type — Segoe UI Variable stack, no bundled webfont */
   --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
@@ -69,30 +76,37 @@
   --control-h-compact: 28px;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #15171c;
-    --surface: #1d1f26;
-    --surface-sunken: #171920;
-    --surface-hover: #23262f;
-    --ink: #f3f4f7;
-    --ink-2: #a4a9b5;
-    --ink-3: #6d7380;
-    --hairline: rgba(255, 255, 255, 0.09);
-    --hairline-strong: rgba(255, 255, 255, 0.18);
-    --accent: #ff7246;
-    --accent-hover: #ff8f61;
-    --accent-soft: rgba(255, 114, 70, 0.14);
-    --hold: #ffbb2e;
-    --danger: #ff5577;
-    --ok: #38c98b;
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3);
-    --shadow-floating: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
-  }
+/* Dark theme — only when the user picks it (Settings → General → Appearance,
+   or the Light/Dark switch in the settings sidebar). */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #15171c;
+  --surface: #1d1f26;
+  --surface-sunken: #171920;
+  --surface-hover: #23262f;
+  --ink: #f3f4f7;
+  --ink-2: #a4a9b5;
+  --ink-3: #6d7380;
+  --hairline: rgba(255, 255, 255, 0.09);
+  --hairline-strong: rgba(255, 255, 255, 0.18);
+  --accent: #ff7246;
+  --accent-hover: #ff8f61;
+  --accent-soft: rgba(255, 114, 70, 0.14);
+  --hold: #ffbb2e;
+  --danger: #ff5577;
+  --ok: #38c98b;
+  --focus: #f3f4f7;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-floating: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; }
+/* #app MUST have a definite height: every view root is height:100%, and
+   100% of an auto-height parent collapses to content height — the view then
+   grows past the window, body{overflow:hidden} clips it, and the inner
+   overflow-y:auto region never scrolls (Phase 0 "settings not scrollable"). */
+#app { height: 100%; min-height: 0; }
 body {
   font-family: var(--font);
   font-size: var(--text-body);
@@ -110,10 +124,11 @@ a:hover { text-decoration: underline; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--r-field); }
 ::selection { background: var(--accent-soft); }
 
-/* Thin themed scrollbar */
-.scroll { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--hairline-strong) transparent; }
-.scroll::-webkit-scrollbar { width: 8px; }
-.scroll::-webkit-scrollbar-thumb { background: var(--hairline-strong); border-radius: 4px; border: 2px solid transparent; background-clip: padding-box; }
+/* Themed scrollbar — visible enough that users can see the pane scrolls */
+.scroll { overflow-y: auto; min-height: 0; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--ink-3) transparent; }
+.scroll::-webkit-scrollbar { width: 10px; }
+.scroll::-webkit-scrollbar-thumb { background: var(--ink-3); border-radius: 5px; border: 3px solid transparent; background-clip: padding-box; }
+.scroll::-webkit-scrollbar-thumb:hover { background: var(--ink-2); background-clip: padding-box; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

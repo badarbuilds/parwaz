@@ -73,9 +73,9 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "mistral": "https://api.mistral.ai/v1",
     "nvidia": "https://integrate.api.nvidia.com/v1",
     "sambanova": "https://api.sambanova.ai/v1",
-    # {account_id} is a template: the user's Cloudflare account ID must be
-    # substituted before use (Tier 2, research §5.2 item 1 — not yet done;
-    # Settings must collect the account ID, see app/catalog/providers.json).
+    # {account_id} is a template: Config.base_url substitutes the user's
+    # Cloudflare account ID from CLOUDFLARE_ACCOUNT_ID (research §5.2 item 1;
+    # Settings collects the account ID, see app/catalog/providers.json).
     "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
     "ovh": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
     "dashscope": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
@@ -91,6 +91,24 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     # audio/stt.py refuses any other host.
     "whisper-local": "http://127.0.0.1:8178/v1",
 }
+
+# Parwaz provider fallback chain (research/02-providers.md §7), in order:
+# quality+quota first, then speed, the aggregator, then progressively
+# smaller free quotas, keyless OVH last. This list alone authorizes
+# NOTHING: a fallback spec is used only when provider_fallback_consent
+# grants its company (see fallback_consented). Default consent is empty,
+# so out of the box only the primary `provider` ever receives screenshots.
+# A key sitting in the environment never enables a fallback by itself.
+# Note: groq qwen3.8-27b's coordinate space is unbenchmarked (research
+# §5.2 item 4); it stays opt-in through consent like every other fallback.
+DEFAULT_PROVIDER_FALLBACKS: list[str] = [
+    "gemini:gemini-3.5-flash-lite",
+    "groq:qwen/qwen3.8-27b",
+    "openrouter:google/gemma-4-31b-it:free",
+    "cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct",
+    "sambanova:gemma-4-31B-it",
+    "ovh:Qwen2.5-VL-72B-Instruct",
+]
 
 FREEFALL_ENVS = {
     "FREEFALL_POINTER": "pointer",
@@ -123,6 +141,11 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # pick (safety/egress.py).
         "allowed_providers",
         "allowed_deciders",
+        # Fallback providers and their per-company consent: a cloned repo
+        # must not reroute screenshots to another company, nor grant the
+        # consent that would let it (providers/fallback.py).
+        "provider_fallbacks",
+        "provider_fallback_consent",
         "risk_check",
         "risk_threshold",
         "risk_timeout_s",
@@ -138,6 +161,10 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "provider",
         "stt",
         "stt_early",
+        # Spoken replies: a cloned repo must not send the model's say lines
+        # (which can quote the screen) to a hosted speech service.
+        "tts",
+        "tts_voice",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -229,6 +256,19 @@ class Config:
     provider: str = "gemini:gemini-3.5-flash-lite"
     decider: str = "openai:gpt-6-luna"
     dry_run: bool = True
+    # Ordered fallback planner specs (research §7). Used ONLY for companies
+    # granted in provider_fallback_consent; empty consent (the default)
+    # means primary-only. Settings writes both when the user enables a
+    # fallback company; FREEFALL_PROVIDER_FALLBACKS (comma-separated specs)
+    # and FREEFALL_PROVIDER_FALLBACK_CONSENT (comma-separated consent keys,
+    # e.g. "groq,openrouter:google,cloudflare") set them from the
+    # environment. Fall-over rules: providers/fallback.py + brain/loop.py.
+    provider_fallbacks: list[str] = field(default_factory=lambda: list(DEFAULT_PROVIDER_FALLBACKS))
+    # Per-company consent flags, e.g. {"groq": True, "openrouter:google": True}.
+    # Keys are fallback_consent_key(spec); a bare vendor key ("openrouter")
+    # consents to that intermediary for any serving company — Settings
+    # should write the specific key. False/absent = never used.
+    provider_fallback_consent: dict[str, bool] = field(default_factory=dict)
 
     # capture
     max_edge: int = 1280
@@ -293,7 +333,14 @@ class Config:
     dexter_allow_cleartext: bool = False
 
     # voice
-    stt: str = "openai:gpt-4o-mini-transcribe"  # "whisper-local" keeps the audio on this Mac
+    # Parwaz default: Groq Whisper free tier (research §2.2/§4; one Groq key
+    # also covers the planner fallback). Alternatives: "gemini:<model>"
+    # (Gemini audio, same key as the default planner), "parakeet:v3" /
+    # "whisper-local" (audio stays on this computer), "openai:<model>".
+    # Naming matters: under serve --only-named-hosted or a local planner an
+    # unnamed hosted stt is turned off (safety/egress.keep_unnamed_local),
+    # so Settings must name the user's choice (FREEFALL_STT / --stt).
+    stt: str = "groq:whisper-large-v3-turbo"
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
@@ -303,6 +350,14 @@ class Config:
     # (audio/early.py). "auto": only when speech-to-text stays on this
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
+    # Spoken replies (audio/tts.py). Off by default: say lines are text only
+    # until the user enables a voice. "sapi" = Windows SAPI on the app side
+    # (offline, no key; brain returns text-for-SAPI), "edge:<voice>" =
+    # optional user-installed edge-tts (Microsoft endpoint, no key),
+    # "openai:<model>" / "openai-compatible:<model>" = /audio/speech.
+    # FREEFALL_TTS / FREEFALL_TTS_VOICE set these from the environment.
+    tts: str = "off"
+    tts_voice: str = ""  # voice name for the chosen route; "" = its default
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
@@ -365,6 +420,22 @@ class Config:
 
     def base_url(self, vendor: str) -> str:
         url = self.base_url_unchecked(vendor)
+        if "{account_id}" in url:
+            # Cloudflare Workers AI (research §5.2 item 1): the account ID
+            # is part of the URL. It is an identifier, not a key, but it is
+            # still scrubbed from errors/logs like one, and never echoed.
+            account = (os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+            if not account:
+                raise ValueError(
+                    f"base URL for {vendor!r} needs your Cloudflare account ID: "
+                    "set CLOUDFLARE_ACCOUNT_ID (Settings > Models > Cloudflare)"
+                )
+            if not all(c.isalnum() or c in "_-" for c in account):
+                raise ValueError("CLOUDFLARE_ACCOUNT_ID is not a valid account ID")
+            from .redact import remember_env
+
+            remember_env("CLOUDFLARE_ACCOUNT_ID")
+            url = url.replace("{account_id}", account)
         if url:
             check_base_url(vendor, url)
         return url
@@ -539,7 +610,10 @@ def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
 # Vendors that route to another company's model: the company is the model's
 # prefix ("openrouter:google/..." goes to Google, "openrouter:anthropic/..."
 # to Anthropic), so the vendor alone does not say who gets the screen.
-ROUTING_VENDORS = frozenset({"openrouter", "vercel"})
+# together/huggingface/hf route to other labs' models too (research §5.2
+# item 5). Cloudflare model IDs (@cf/<lab>/...) stay vendor-only: consent
+# copy names Cloudflare plus the model lab.
+ROUTING_VENDORS = frozenset({"openrouter", "vercel", "together", "huggingface", "hf"})
 # Specs that wrap another spec: "structured:<provider spec>", "jev:openrouter:<model>".
 WRAPPING_VENDORS = {"structured": "structured", "jev": "jev", "typesafe": "jev"}
 
@@ -623,6 +697,13 @@ def load_config(
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env], env))
             named.add(name)
+    # Consent is a table in TOML; from the environment (how the app injects
+    # Settings choices) it is a comma-separated list of consent keys:
+    # FREEFALL_PROVIDER_FALLBACK_CONSENT=groq,openrouter:google,cloudflare
+    consent_env = os.environ.get("FREEFALL_PROVIDER_FALLBACK_CONSENT")
+    if consent_env is not None:
+        cfg.provider_fallback_consent = {_consent_name(part): True for part in consent_env.split(",") if part.strip()}
+        named.add("provider_fallback_consent")
     if overrides:
         named |= _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
     if app_provider and not (overrides or {}).get("provider"):
@@ -653,6 +734,29 @@ def load_config(
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    # Fallback specs and consent: fail at load, not mid-task, and never let
+    # a malformed consent value read as a grant.
+    for spec in cfg.provider_fallbacks:
+        vendor, model = split_spec(str(spec))
+        if not vendor or (not model and vendor not in ("fake", "chatgpt", "codex")):
+            raise ConfigError(
+                f"provider_fallbacks entry {spec!r} must be vendor:model "
+                "(check FREEFALL_PROVIDER_FALLBACKS or the config file)"
+            )
+    if not isinstance(cfg.provider_fallback_consent, dict) or not all(
+        isinstance(k, str) and isinstance(v, bool) for k, v in cfg.provider_fallback_consent.items()
+    ):
+        raise ConfigError(
+            "provider_fallback_consent must be a table of true/false flags, "
+            'e.g. [provider_fallback_consent] groq = true, "openrouter:google" = true'
+        )
+    cfg.provider_fallback_consent = {_consent_name(k): v for k, v in cfg.provider_fallback_consent.items()}
+    tts_vendor = split_spec(str(cfg.tts or "off"))[0] or "off"
+    if tts_vendor not in ("off", "sapi", "edge", "openai", "openai-compatible", "fake"):
+        raise ConfigError(
+            f"tts must be off, sapi, edge:<voice>, openai:<model> or openai-compatible:<model>, "
+            f"not {cfg.tts!r} (check FREEFALL_TTS or the config file)"
+        )
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
     from .safety.egress import keep_local
@@ -667,3 +771,58 @@ def split_spec(spec: str) -> tuple[str, str]:
     if not sep:
         return vendor.strip().lower(), ""
     return vendor.strip().lower(), rest.strip()
+
+
+# Vendor aliases that reach the same company, for consent keys: consent for
+# "google" is consent for "gemini", "hf" for "huggingface", and so on.
+_CONSENT_ALIASES = {"google": "gemini", "claude": "anthropic", "hf": "huggingface", "qwen": "dashscope"}
+
+
+def _consent_name(name: str) -> str:
+    name = name.strip().lower()
+    vendor, sep, rest = name.partition(":")
+    vendor = _CONSENT_ALIASES.get(vendor, vendor)
+    return f"{vendor}:{rest}" if sep and rest else vendor
+
+
+def fallback_consent_key(spec: str) -> str:
+    """The provider_fallback_consent key that authorizes fallback `spec`:
+    the vendor for a direct provider ("groq", "cloudflare", "sambanova",
+    "ovh", "gemini"), and "vendor:company" for a routing vendor, where both
+    the intermediary and the serving company receive the screenshots
+    ("openrouter:google"). Settings writes exactly this key per company."""
+    vendor, rest = split_spec(spec)
+    vendor = _CONSENT_ALIASES.get(vendor, vendor)
+    if vendor in ROUTING_VENDORS:
+        company, sep, _ = rest.partition("/")
+        if sep and company.strip():
+            return f"{vendor}:{company.strip().lower()}"
+    return vendor
+
+
+def fallback_consented(cfg: Config, spec: str) -> bool:
+    """True only when the user granted consent for `spec`'s company. A bare
+    vendor key ("openrouter": true) consents to that intermediary for any
+    serving company; the specific key ("openrouter:google") is what
+    Settings should write. Absent or False never consents, and a key in
+    the environment is not consent."""
+    consent = {_consent_name(str(k)): v is True for k, v in (cfg.provider_fallback_consent or {}).items()}
+    if consent.get(fallback_consent_key(spec)):
+        return True
+    vendor = _CONSENT_ALIASES.get(split_spec(spec)[0], split_spec(spec)[0])
+    return bool(consent.get(vendor))
+
+
+def consented_fallbacks(cfg: Config, primary: str | None = None) -> list[str]:
+    """The fallback specs that may actually be used, in configured order:
+    consented companies only, duplicates and the primary spec itself
+    dropped. Empty by default (no consent granted = primary only)."""
+    primary = (primary if primary is not None else cfg.provider).strip()
+    out: list[str] = []
+    for spec in cfg.provider_fallbacks or []:
+        spec = str(spec).strip()
+        if not spec or spec == primary or spec in out:
+            continue
+        if fallback_consented(cfg, spec):
+            out.append(spec)
+    return out

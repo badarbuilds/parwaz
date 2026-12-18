@@ -1,3 +1,4 @@
+import { inTauri } from '../bridge';
 import { icon, type IconName } from '../icons';
 import { MODES, type Mode } from '../store';
 
@@ -99,4 +100,51 @@ export function statusPill(text: string, dot: 'ok' | 'accent' | 'hold' | 'danger
 export function setPill(pill: HTMLElement, text: string, dot: 'ok' | 'accent' | 'hold' | 'danger' | 'idle', pulse = false): void {
   const cls = dot === 'idle' ? 'dot' : `dot dot-${dot}${pulse ? ' dot-pulse' : ''}`;
   pill.innerHTML = `<span class="${cls}"></span><span class="pill-text">${esc(text)}</span>`;
+}
+
+/** Honest capability line, shown on every task surface. In the installed
+ *  app fast commands are real and instant; bigger tasks use the AI
+ *  provider (saved key + screen-share consent). In the browser preview
+ *  there is no host, so tasks are a labelled simulation. */
+export const PREVIEW_TEXT =
+  'Browser preview — tasks are simulated here. In the installed app, fast commands run instantly.';
+export const READY_TEXT =
+  'Fast commands (open, search, minimize) run instantly. Bigger tasks use your AI provider and ask before sharing your screen.';
+
+/**
+ * Slim status banner. Reuses .card/.badge; the only inline styles are the
+ * one-row flex layout.
+ */
+export function previewBanner(): HTMLElement {
+  const host = inTauri();
+  return h(`
+    <div class="card" role="note" style="display:flex;align-items:center;gap:var(--sp-2);padding:8px var(--sp-3)">
+      <span class="badge badge-vision">${host ? 'Ready' : 'Preview'}</span>
+      <span style="color:var(--ink-2);font-size:var(--text-callout)">${esc(host ? READY_TEXT : PREVIEW_TEXT)}</span>
+    </div>`);
+}
+
+/** Compact status badge for tight surfaces (command bar top row). */
+export function previewBadge(): HTMLElement {
+  const host = inTauri();
+  return h(`<span class="badge badge-vision" title="${esc(host ? READY_TEXT : PREVIEW_TEXT)}">${host ? 'Fast + AI tasks' : 'Preview · simulated'}</span>`);
+}
+
+/**
+ * Run cb every time this window becomes the active surface again.
+ *
+ * Tauri windows are created once and only shown/hidden afterwards, so a
+ * view's render-time autofocus runs exactly once (while still hidden) and
+ * never again — the root cause of the "nothing feels active" report.
+ * We listen on three redundant signals so activation works whichever the
+ * host provides: DOM window focus (host set_focus), visibilitychange
+ * (host show/hide), and a 'parwaz:shown' CustomEvent the host may dispatch
+ * via eval after showing (see bridge.ts HOST COMMANDS contract).
+ */
+export function onWindowShown(cb: () => void): void {
+  window.addEventListener('focus', cb);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') cb();
+  });
+  window.addEventListener('parwaz:shown', cb);
 }

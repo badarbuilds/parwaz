@@ -50,6 +50,7 @@ def clean_env(**overrides: str) -> dict[str, str]:
     env = dict(os.environ)
     for name in ALL_KEY_ENVS:
         env.pop(name, None)
+    env.pop("CLOUDFLARE_ACCOUNT_ID", None)
     for vendor in TIER1:
         env.pop(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL", None)
     env.update(overrides)
@@ -73,19 +74,23 @@ class TestTier1Vendors(unittest.TestCase):
             with self.subTest(vendor=vendor):
                 self.assertEqual(DEFAULT_BASE_URLS.get(vendor), url)
                 self.assertEqual(DEFAULT_KEY_ENVS.get(vendor), envs)
-                with mock.patch.dict(os.environ, clean_env(), clear=True):
-                    self.assertEqual(cfg.base_url(vendor), url)
+                # Cloudflare's URL is a template: {account_id} is substituted
+                # from CLOUDFLARE_ACCOUNT_ID by Config.base_url.
+                env = clean_env(CLOUDFLARE_ACCOUNT_ID="fake-account-id")
+                with mock.patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(cfg.base_url(vendor), url.replace("{account_id}", "fake-account-id"))
 
     def test_get_provider_resolves_to_openai_compatible_adapter(self):
         for vendor, (url, envs) in TIER1.items():
             with self.subTest(vendor=vendor):
                 fake = f"fake-{vendor}-key"
-                with mock.patch.dict(os.environ, clean_env(**{envs[0]: fake}), clear=True):
+                env = clean_env(**{envs[0]: fake, "CLOUDFLARE_ACCOUNT_ID": "fake-account-id"})
+                with mock.patch.dict(os.environ, env, clear=True):
                     provider = get_provider(f"{vendor}:some-model", Config())
                 self.assertIsInstance(provider, OpenAICompatibleProvider)
                 self.assertEqual(provider.vendor, vendor)
                 self.assertEqual(provider.model, "some-model")
-                self.assertEqual(provider.base_url, url)
+                self.assertEqual(provider.base_url, url.replace("{account_id}", "fake-account-id"))
                 # The provider picked up its own vendor's key, not a generic one.
                 self.assertEqual(provider.headers().get("authorization"), f"Bearer {fake}")
 
@@ -108,9 +113,22 @@ class TestTier1Vendors(unittest.TestCase):
                         self.assertEqual(cfg.api_key(vendor), "fake-0")
 
     def test_cloudflare_base_url_is_a_template_needing_account_id(self):
-        # Tier 2 (research §5.2 item 1) substitutes {account_id}; until then
-        # the placeholder must stay visible so Settings/catalog can flag it.
-        self.assertIn("{account_id}", Config().base_url("cloudflare"))
+        # Research §5.2 item 1: {account_id} is substituted from
+        # CLOUDFLARE_ACCOUNT_ID; without it, base_url refuses and names the
+        # missing setting (never echoing a substituted ID).
+        cfg = Config()
+        self.assertIn("{account_id}", cfg.base_url_unchecked("cloudflare"))
+        with mock.patch.dict(os.environ, clean_env(), clear=True):
+            with self.assertRaisesRegex(ValueError, "CLOUDFLARE_ACCOUNT_ID"):
+                cfg.base_url("cloudflare")
+        with mock.patch.dict(os.environ, clean_env(CLOUDFLARE_ACCOUNT_ID="fake-account-id"), clear=True):
+            self.assertEqual(
+                cfg.base_url("cloudflare"),
+                "https://api.cloudflare.com/client/v4/accounts/fake-account-id/ai/v1",
+            )
+        with mock.patch.dict(os.environ, clean_env(CLOUDFLARE_ACCOUNT_ID="../evil"), clear=True):
+            with self.assertRaisesRegex(ValueError, "not a valid account ID"):
+                cfg.base_url("cloudflare")
 
     def test_ovh_is_keyless(self):
         # Anonymous tier: a missing token must not block a task.

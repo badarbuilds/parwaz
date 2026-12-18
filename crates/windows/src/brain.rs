@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use freefall_client_core::BrainSpawnEnv;
 use freefall_client_core::owner::{self, Place};
 
 /// How long a brain may take to listen. Its first start can be slow while
@@ -34,9 +35,19 @@ pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
     python.is_file().then_some(python)
 }
 
+/// The brain command `freefall-brain.cmd` runs, on `addr`, with no
+/// settings env injected. See [`command_with_env`].
+pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
+    command_with_env(python, addr, token, &BrainSpawnEnv::default())
+}
+
 /// The brain command `freefall-brain.cmd` runs, on `addr`.
 /// `token`: the owner token the brain proves to this client.
-pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
+/// `env`: settings injection (provider keys/models, config path) built
+/// by the settings lane; applied AFTER the `serve` args because
+/// `--config` is a `serve` flag. It cannot set or remove the spawner's
+/// own `FREEFALL_OWNER_TOKEN` / `FREEFALL_EXIT_WITH_APP` (core enforces).
+pub fn command_with_env(python: &Path, addr: SocketAddr, token: &str, env: &BrainSpawnEnv) -> Command {
     let mut cmd = Command::new(python);
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
     // cannot load code into the brain (as freefall-brain.cmd).
@@ -55,6 +66,7 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // A brain given an owner token serves only the app holding it.
         // The brain reads it once and removes it from its environment.
         .env(owner::TOKEN_ENV, token);
+    env.apply_to_command(&mut cmd);
     cmd
 }
 
@@ -215,8 +227,26 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> 
     ensure_with(url, exe, wait, owner::from_env(url))
 }
 
+/// [`ensure`] with settings env injected into a brain this run starts.
+/// Note: if an already-listening brain is reused, `env` does not apply to
+/// it — the session lane owns restarting the brain on settings change.
+pub fn ensure_with_env(url: &str, exe: &Path, wait: Duration, env: &BrainSpawnEnv) -> Result<Ensured, String> {
+    ensure_with_launcher_and_env(url, exe, wait, owner::from_env(url), env)
+}
+
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).
 pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
+    ensure_with_launcher_and_env(url, exe, wait, launcher, &BrainSpawnEnv::default())
+}
+
+/// [`ensure`] with both the launcher's token and settings env.
+pub fn ensure_with_launcher_and_env(
+    url: &str,
+    exe: &Path,
+    wait: Duration,
+    launcher: Option<String>,
+    env: &BrainSpawnEnv,
+) -> Result<Ensured, String> {
     let unverified = || Ensured {
         started: None,
         url: url.to_string(),
@@ -245,7 +275,7 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
             }
             eprintln!("Starting the bundled brain on {addr}. It stops when this run ends.");
             let token = owner::random_hex()?;
-            let started = StartedBrain::start(command(&python, addr, &token), addr, wait)?;
+            let started = StartedBrain::start(command_with_env(&python, addr, &token, env), addr, wait)?;
             Ok(Ensured {
                 started: Some(started),
                 url: owner::url(addr),
@@ -308,6 +338,29 @@ mod tests {
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
         let token = "a".repeat(64);
         assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), Some(token.as_ref()))));
+    }
+
+    #[test]
+    fn settings_env_and_config_land_after_the_serve_args() {
+        let addr: SocketAddr = "127.0.0.1:8799".parse().unwrap();
+        let mut env = BrainSpawnEnv::new(
+            [("GEMINI_API_KEY", "k"), ("FREEFALL_STT", "gemini:x")],
+            Some(PathBuf::from(r"C:\Parwaz\brain.toml")),
+        )
+        .unwrap();
+        env.remove_env("OPENAI_API_KEY").unwrap();
+        let cmd = command_with_env(Path::new("python.exe"), addr, &"a".repeat(64), &env);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let serve = args.iter().position(|a| a == "serve").unwrap();
+        let config = args.iter().position(|a| a == "--config").unwrap();
+        assert!(config > serve, "--config is a serve flag: {args:?}");
+        assert_eq!(args[config + 1], r"C:\Parwaz\brain.toml");
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&("GEMINI_API_KEY".as_ref(), Some("k".as_ref()))));
+        assert!(envs.contains(&("OPENAI_API_KEY".as_ref(), None)), "stale key removed");
+        let token = "a".repeat(64);
+        assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), Some(token.as_ref()))));
+        assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
     }
 
     #[test]

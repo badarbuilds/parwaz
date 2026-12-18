@@ -1,8 +1,14 @@
-// Parwaz the buddy — one locked character (ui-spec §4). Round canopy body,
-// two dark eyes, small smile, stubby wing-arms, tiny feet. Same SVG rig in
-// every surface (main, command bar, companion overlay, settings preview).
-// The buddy never disappears; idle antics run whenever state is idle.
+// The buddy — whichever buddy the user picked in Settings (buddies.ts),
+// rendered through the one parametric SVG rig that shares the locked
+// animation contract in buddy.css. Same rig in every surface (main,
+// command bar, companion overlay, settings preview); selection/color
+// changes sync live via subscribeBuddyChanges (storage + BroadcastChannel),
+// so the desktop buddy changes the moment Settings does. The buddy never
+// disappears; idle antics run whenever state is idle.
 import './buddy.css';
+import {
+  getSelectedBuddy, renderBuddySVG, subscribeBuddyChanges, type BuddyDef,
+} from './buddies';
 
 export type BuddyState =
   | 'idle' | 'listening' | 'thinking' | 'acting'
@@ -13,11 +19,12 @@ const ANTICS = [
   'scratch', 'look', 'tilt', 'squash', 'think', 'wave', 'hop',
 ] as const;
 
+// {name} is replaced with the selected buddy's name.
 const GIGGLE_LINES = [
   'Hey! That tickles.',
-  'Ready when you are.',
-  'Hold Ctrl+Space and talk to me.',
-  'I can click things. Just ask.',
+  '{name} here — ready when you are.',
+  'Click me and talk, or right-click to type.',
+  'Fast commands run instantly. Bigger tasks ask first.',
   'Dry-run first, always safe.',
   'Esc twice stops everything.',
 ];
@@ -28,40 +35,6 @@ const STATE_LABEL: Record<BuddyState, string> = {
   stopped: 'Stopped', error: 'Something went wrong',
 };
 
-function buddySvg(size: number): string {
-  return `
-  <svg width="${size}" height="${size}" viewBox="0 0 120 120" role="img" aria-label="Parwaz">
-    <ellipse class="ground" cx="60" cy="110" rx="30" ry="5.5"/>
-    <circle class="ring-burst" cx="60" cy="62" r="46"/>
-    <g class="buddy-rig">
-      <ellipse class="foot" cx="46" cy="105" rx="9" ry="4.5"/>
-      <ellipse class="foot" cx="74" cy="105" rx="9" ry="4.5"/>
-      <ellipse class="wing wing-l" cx="19" cy="70" rx="9" ry="16" transform="rotate(18 19 70)"/>
-      <ellipse class="wing wing-r" cx="101" cy="70" rx="9" ry="16" transform="rotate(-18 101 70)"/>
-      <g class="head-tilt">
-        <path class="body" d="M60 10 C87 10 101 34 99.5 61 C98 89 82 105 60 105 C38 105 22 89 20.5 61 C19 34 33 10 60 10 Z"/>
-        <ellipse class="belly" cx="60" cy="82" rx="24" ry="18"/>
-        <path class="brow" d="M38 44 l11 4M82 44 l-11 4"/>
-        <g class="eyes-wrap"><g class="pupils">
-          <ellipse class="eye-ball" cx="46" cy="56" rx="5.2" ry="7"/>
-          <ellipse class="eye-ball" cx="74" cy="56" rx="5.2" ry="7"/>
-          <circle class="eye-hi" cx="47.8" cy="53.2" r="1.9"/>
-          <circle class="eye-hi" cx="75.8" cy="53.2" r="1.9"/>
-        </g></g>
-        <path class="happy-eye" d="M39 57 q7 -7 14 0M67 57 q7 -7 14 0"/>
-        <path class="dizzy-eye" d="M41 51 l10 10M51 51 l-10 10M69 51 l10 10M79 51 l-10 10"/>
-        <path class="mouth" d="M51 72 q9 7 18 0"/>
-        <ellipse class="mouth-open" cx="60" cy="74" rx="6" ry="7.5"/>
-        <rect class="ear-cup" x="15" y="48" width="9" height="17" rx="4.5"/>
-      </g>
-      <circle class="thought thought-1" cx="88" cy="22" r="4"/>
-      <circle class="thought thought-2" cx="97" cy="13" r="5.5"/>
-      <circle class="thought thought-3" cx="108" cy="3" r="7.5"/>
-      <g class="pause-badge"><circle cx="96" cy="94" r="11"/><rect x="91.5" y="88" width="3.4" height="12" rx="1.6"/><rect x="97.5" y="88" width="3.4" height="12" rx="1.6"/></g>
-    </g>
-  </svg>`;
-}
-
 export interface BuddyOptions {
   size?: number;
   bubble?: boolean;       // speech bubble above the buddy
@@ -69,6 +42,8 @@ export interface BuddyOptions {
   interactive?: boolean;  // click giggle + hover eye-tracking
   antics?: boolean;       // idle antics loop (default on)
   onDoubleClick?: () => void;
+  /** Follow the Settings buddy selection live. Default true. */
+  followSelected?: boolean;
 }
 
 export class Buddy {
@@ -83,20 +58,25 @@ export class Buddy {
   private lastAntic = '';
   private giggleIndex = 0;
   private lastLineAt = 0;
+  private lastHoverAt = 0;
   private reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   private disposed = false;
+  private def: BuddyDef = getSelectedBuddy();
+  private size: number;
+  private unsubscribeBuddy: (() => void) | null = null;
 
   constructor(opts: BuddyOptions = {}) {
-    const size = opts.size ?? 72;
+    this.size = opts.size ?? 72;
     this.element = document.createElement('div');
     this.element.className = 'buddy-wrap';
     this.element.innerHTML = `
       ${opts.bubble ? '<div class="bubble buddy-bubble" hidden></div>' : ''}
-      <div class="buddy" data-state="idle" title="Parwaz">
+      <div class="buddy" data-state="idle" title="${this.def.name}">
         <div class="buddy-rings" aria-hidden="true"><span></span><span></span><span></span></div>
-        ${buddySvg(size)}
+        <span class="buddy-svg"></span>
       </div>
       ${opts.pill ? '<div class="pill buddy-pill" hidden></div>' : ''}`;
+    this.renderSvg();
     this.buddyEl = this.element.querySelector('.buddy') as HTMLElement;
     this.bubbleEl = this.element.querySelector('.buddy-bubble');
     this.pillEl = this.element.querySelector('.buddy-pill');
@@ -105,14 +85,76 @@ export class Buddy {
     if (opts.interactive !== false) {
       this.buddyEl.addEventListener('click', () => this.giggle());
       if (opts.onDoubleClick) this.buddyEl.addEventListener('dblclick', opts.onDoubleClick);
+      // Instant hover reaction (wave, throttled) — the buddy must never
+      // feel dead under the cursor. Companion overlay also drives this
+      // from host cursor polling (see views/companion.ts).
+      this.buddyEl.addEventListener('mouseenter', () => this.hoverReact());
       // Hover eye-tracking: pupils follow the cursor anywhere in the window.
       window.addEventListener('mousemove', this.trackEyes, { passive: true });
     }
     if (opts.antics !== false && !this.reduced) this.scheduleAntic(2500);
+    if (opts.followSelected !== false) {
+      this.unsubscribeBuddy = subscribeBuddyChanges((def) => {
+        if (this.disposed) return;
+        this.def = def;
+        this.buddyEl.title = def.name;
+        this.renderSvg();
+        this.pupilsEl = this.element.querySelector('.pupils');
+        this.playAntic('wave');
+      });
+    }
+  }
+
+  /** The buddy currently shown (name/shape/color from Settings). */
+  getDef(): BuddyDef { return this.def; }
+  get name(): string { return this.def.name; }
+
+  private renderSvg(): void {
+    const host = this.element.querySelector('.buddy-svg');
+    if (host) host.innerHTML = renderBuddySVG(this.def, this.size);
+  }
+
+  /** Pupils look toward a point dx/dy logical px from the buddy centre.
+   *  Used by the companion overlay with host-polled cursor offsets, where
+   *  DOM mousemove does not exist while the overlay is click-through. */
+  lookAt(dx: number, dy: number): void {
+    if (!this.pupilsEl || this.state !== 'idle' || this.disposed || this.reduced) return;
+    const dist = Math.hypot(dx, dy);
+    const max = 3.2; // svg units
+    const k = dist === 0 ? 0 : Math.min(1, dist / 220);
+    const x = (dx / (dist || 1)) * max * k;
+    const y = (dy / (dist || 1)) * max * 0.7 * k;
+    this.pupilsEl.style.transform = `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px)`;
+  }
+
+  /** Cursor arrived on/near the buddy: wave hello (throttled to 4s). */
+  hoverReact(): void {
+    if (this.state !== 'idle' || this.disposed) return;
+    const now = Date.now();
+    if (now - this.lastHoverAt < 4000) return;
+    this.lastHoverAt = now;
+    this.playAntic('wave');
+  }
+
+  /** Pointer pressed on the buddy: immediate squash so the click/drag
+   *  feels acknowledged before pointerup decides click vs drag. */
+  pressReact(): void {
+    if (this.disposed) return;
+    this.buddyEl.classList.remove('pressed');
+    void this.buddyEl.offsetWidth; // restart animation
+    this.buddyEl.classList.add('pressed');
+    window.setTimeout(() => this.buddyEl.classList.remove('pressed'), 320);
+  }
+
+  /** Dragging pose (tilt + wings up + grabbing cursor) while parked-move
+   *  is in progress; idle antics resume on release. */
+  setDragging(dragging: boolean): void {
+    this.buddyEl.classList.toggle('dragging', dragging);
+    if (dragging) this.hideBubble();
   }
 
   private trackEyes = (e: MouseEvent): void => {
-    if (!this.pupilsEl || this.state !== 'idle' || this.disposed) return;
+    if (!this.pupilsEl || this.state !== 'idle' || this.disposed || this.reduced) return;
     const r = this.buddyEl.getBoundingClientRect();
     if (r.width === 0) return;
     const dx = e.clientX - (r.left + r.width / 2);
@@ -166,7 +208,8 @@ export class Buddy {
     window.setTimeout(() => this.buddyEl.classList.remove('giggle'), 1500);
     if (Date.now() - this.lastLineAt > 3000) {
       this.lastLineAt = Date.now();
-      const line = GIGGLE_LINES[this.giggleIndex % GIGGLE_LINES.length] ?? '';
+      const line = (GIGGLE_LINES[this.giggleIndex % GIGGLE_LINES.length] ?? '')
+        .replace('{name}', this.def.name);
       this.giggleIndex += 1;
       this.say(line, 2800);
     }
@@ -213,6 +256,8 @@ export class Buddy {
 
   dispose(): void {
     this.disposed = true;
+    this.unsubscribeBuddy?.();
+    this.unsubscribeBuddy = null;
     window.clearTimeout(this.anticTimer);
     window.clearTimeout(this.bubbleTimer);
     window.removeEventListener('mousemove', this.trackEyes);

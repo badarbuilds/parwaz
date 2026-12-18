@@ -126,12 +126,21 @@ impl InputArbiter {
     }
 }
 
-/// What a client without UI answers to `confirm.request`.
+/// What a client answers to `confirm.request`.
+///
+/// `Deny` is the safe default and what a client without UI must use.
+/// `Ask` parks the request in the session (see
+/// `session::Client::pending_confirm`) until the UI answers through
+/// `session::Client::reply_confirm`; no answer before the request's
+/// countdown expires, a stop, or an already-stopped session all deny.
+/// `Approve` answers yes at once and exists for tests and the headless
+/// runner's explicit opt-in — a GUI must not use it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

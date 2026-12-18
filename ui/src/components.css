@@ -22,6 +22,9 @@
 .btn-danger:hover:not(:disabled) { opacity: 0.9; }
 .btn-sm { height: var(--control-h-compact); padding: 0 var(--sp-3); font-size: var(--text-label); }
 .btn-lg { height: 36px; padding: 0 var(--sp-5); }
+a.btn { text-decoration: none; }
+a.btn:hover { text-decoration: none; }
+.btn svg { flex: none; }
 
 .icon-btn {
   display: inline-flex; align-items: center; justify-content: center;
@@ -45,17 +48,17 @@
 }
 .group-title:first-child { margin-top: 0; }
 .row {
-  display: flex; align-items: center; gap: var(--sp-4);
-  padding: var(--sp-3) var(--sp-4);
+  display: flex; align-items: center; gap: var(--sp-3) var(--sp-4); flex-wrap: wrap;
+  padding: var(--sp-3) var(--sp-4); min-width: 0;
 }
 .row + .row { border-top: 1px solid var(--hairline); }
-.row-text { flex: 1; min-width: 0; }
+.row-text { flex: 1 1 200px; min-width: 0; }
 .row-label { font-weight: 600; font-size: var(--text-headline); line-height: var(--lh-headline); }
 .row-desc { color: var(--ink-2); font-size: var(--text-callout); line-height: var(--lh-callout); margin-top: 2px; }
 
 /* ---------- Segmented control ---------- */
 .segmented {
-  display: inline-flex; gap: 2px; padding: 2px;
+  display: inline-flex; gap: 2px; padding: 2px; max-width: 100%; flex-wrap: wrap;
   background: var(--surface-sunken); border: 1px solid var(--hairline);
   border-radius: var(--r-segment);
 }
@@ -93,7 +96,7 @@
 
 /* ---------- Fields ---------- */
 .field {
-  height: var(--control-h); padding: 0 var(--sp-3); width: 100%;
+  height: var(--control-h); padding: 0 var(--sp-3); width: 100%; min-width: 0;
   background: var(--surface); border: 1px solid var(--hairline-strong);
   border-radius: var(--r-field); font-size: var(--text-body);
   transition: border-color var(--dur-fast) var(--ease);
@@ -103,7 +106,7 @@
 select.field { appearance: none; padding-right: var(--sp-6);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238c919c' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat; background-position: right 10px center; }
-.field-wrap { position: relative; display: flex; align-items: center; }
+.field-wrap { position: relative; display: flex; align-items: center; min-width: 0; }
 .field-wrap .field { padding-right: 36px; }
 .field-wrap .icon-btn { position: absolute; right: 2px; width: 28px; height: 28px; }
 .field-wrap .icon-btn svg { width: 16px; height: 16px; }
@@ -133,6 +136,7 @@ button.chip:hover { background: var(--surface-hover); border-color: var(--ink-3)
 .badge-free { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
 .badge-vision { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
 .badge-default { background: var(--ink); color: var(--surface); border-color: transparent; }
+.badge-phase { background: var(--hold-soft); color: var(--hold); border-color: transparent; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--ink-3); }
 .dot-ok { background: var(--ok); }
 .dot-accent { background: var(--accent); }

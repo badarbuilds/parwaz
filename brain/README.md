@@ -25,6 +25,30 @@ Parwaz changes so far (Phase 0):
   `qwen`, `together`, `huggingface`, `hf`. No GitHub Models alias — that
   service was retired on 2026-07-30.
 - The Settings provider catalog lives in `../catalog/providers.json`.
+- Provider fallback chain (Gemini → Groq → OpenRouter → Cloudflare →
+  SambaNova → OVH): a fallback runs **only** for companies granted in
+  `provider_fallback_consent` (TOML table or
+  `FREEFALL_PROVIDER_FALLBACK_CONSENT=groq,openrouter:google,...`).
+  Default consent is empty = primary only; a key in the environment never
+  enables a fallback. Fall-over on 429/auth/credits/model-gone/no-key
+  immediately, on 5xx/network after one same-provider retry, only before
+  any command of the turn ran; the turn is replanned on the new provider
+  (prompt + coordinate space rebuilt) and the switch is logged
+  (`provider_fallback`). See `src/freefall/providers/fallback.py`.
+  Cloudflare needs `CLOUDFLARE_ACCOUNT_ID` (substituted into its base URL).
+- Voice: speech-to-text defaults to Groq Whisper free tier
+  (`groq:whisper-large-v3-turbo`, `GROQ_API_KEY`); `gemini:<model>` reuses
+  the planner key, and `serve` pairs an unnamed default STT to Gemini
+  audio when only the Gemini key is set. Push-to-talk interface:
+  16-bit mono PCM in → transcript out (`audio/stt.transcribe_pcm`).
+- Spoken replies are **off by default** (`tts` / `FREEFALL_TTS`):
+  `sapi` = offline Windows voice (brain returns text-for-SAPI for the app
+  to speak, recommended), `edge:<voice>` = optional user-installed
+  edge-tts (not bundled: LGPL-3.0 client, undocumented Microsoft
+  endpoint), `openai:<model>` / `openai-compatible:<model>` =
+  `/audio/speech`. Brain-side API: `audio/tts.speech_payload` →
+  `{text, route, voice, mime, audio_b64, truncated}` for the session
+  protocol to attach to `say` events.
 
 ## Keys
 

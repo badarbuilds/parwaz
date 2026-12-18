@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -30,10 +30,10 @@ publish = false
 # Vendored Freefall crates (path dependencies, new relative layout).
 freefall-protocol = { path = "crates/protocol" }
 freefall-client-core = { path = "crates/core" }
-# NOTE: freefall-windows and parwaz-session are workspace members but are
-# deliberately not listed here yet — nothing depends on them in Phase 0
-# and cargo warns on unused workspace dependencies. Add them here when
-# src-tauri wires the session thread in Phase 1.
+# Phase 1 (Lane N): src-tauri wires the session thread + Windows fast
+# paths, so these are workspace dependencies now.
+freefall-windows = { path = "crates/windows" }
+parwaz-session = { path = "crates/parwaz-session" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 # Plain ws:// to a loopback brain; no TLS stack until a remote brain is supported.

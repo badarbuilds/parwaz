@@ -43,7 +43,15 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from ..providers.base import (
+    Message,
+    Provider,
+    ProviderError,
+    blip_delay,
+    fallover_reason,
+    next_step,
+    unreadable_reply,
+)
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -396,8 +404,15 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        # Consented fallback planners (providers/fallback.fallback_factories):
+        # (spec, factory) in chain order. Empty (the default) = primary only.
+        fallback_providers: list[tuple[str, Callable[[], Provider]]] | None = None,
     ):
         self.provider = provider
+        self._fallbacks = list(fallback_providers or [])
+        self._fallback_next = 0
+        # (from_spec, to_spec, reason) per switch this run, for the UI/log.
+        self.provider_switches: list[tuple[str, str, str]] = []
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -523,6 +538,34 @@ class Brain:
     def _log(self, type_: str, **fields) -> None:
         if self.telemetry:
             self.telemetry.event(type_, **fields)
+
+    def _switch_provider(self, exc: BaseException, reason: str) -> bool:
+        """Fall over to the next consented fallback provider. The caller
+        replans the turn, so the prompt and coordinate space are rebuilt
+        for the new model. A fallback that cannot be built (missing
+        Cloudflare account ID, bad spec) is skipped. The switch is
+        monotonic within a run: a rate-limited primary is not retried on
+        later turns. False when the chain is spent."""
+        while self._fallback_next < len(self._fallbacks):
+            spec, factory = self._fallbacks[self._fallback_next]
+            self._fallback_next += 1
+            try:
+                provider = factory()
+            except Exception as build_exc:
+                self.print(f"fallback {spec} unavailable ({error_text(build_exc, limit=160)}); skipping it")
+                self._log("provider_fallback_skipped", spec=spec, error=error_text(build_exc, limit=300))
+                continue
+            old = str(getattr(self.provider, "name", "the model"))
+            self.provider = provider
+            self.space = coordinate_space(provider, self.cfg.coordinate_space)
+            self.provider_switches.append((old, spec, reason))
+            self.print(
+                f"provider {old} failed ({reason}: {error_text(exc, limit=160)}); "
+                f"switched to {spec} (consented fallback), planning this turn again"
+            )
+            self._log("provider_fallback", from_spec=old, to_spec=spec, reason=reason, error=error_text(exc, limit=300))
+            return True
+        return False
 
     def _answers_prompt(self, keycode: int | None, at: float) -> bool:
         """Was a key pressed at `at` (time.monotonic, on the monitor's
@@ -2423,6 +2466,25 @@ class Brain:
                         "lines only, one per line, with no XML or tool-call markup."
                     )
                     turn -= 1  # the same turn again
+                    continue
+                # Consented fallback chain (providers/fallback.py): fall
+                # over before any line of this turn went to the dispatcher,
+                # so nothing ran twice. 429/auth/credits/model-gone/no-key
+                # cannot heal on the same provider, so they switch at once;
+                # a 5xx/network blip gets the one same-provider retry below
+                # first and switches only if that fails too.
+                reason = fallover_reason(exc) if self._model_failed else None
+                if (
+                    reason is not None
+                    and self._turn_commands == 0
+                    and not self.killswitch.stopped
+                    and (reason not in ("server", "network") or blip_retried)
+                    and self._switch_provider(exc, reason)
+                ):
+                    self.feedback = feedback_before + [f for f in self.feedback if f not in feedback_before]
+                    self.extra_images = images_before + self.extra_images
+                    blip_retried = reread = False  # the new provider gets its own retry
+                    turn -= 1  # the same turn again, on the fallback
                     continue
                 wait = blip_delay(exc) if self._model_failed else None
                 if wait is not None and not blip_retried and self._turn_commands == 0 and not self.killswitch.stopped:

@@ -131,6 +131,46 @@ def blip_delay(exc: BaseException) -> float | None:
     return None
 
 
+# Failures where planning the turn on ANOTHER consented provider can work
+# (providers/fallback.py, brain/loop.py): the quota is spent (429), the key
+# is refused or the credits are gone (401/402/403), the model is gone
+# (404), or the server/connection failed (408, 5xx, network). A 400/413/422
+# is our request's fault and would fail everywhere, so it never falls over;
+# neither does an error after reply text already streamed (the caller
+# checks that: lines may already have run).
+FALLOVER_STATUS = {
+    401: "auth",
+    402: "payment",
+    403: "auth",
+    404: "not_found",
+    408: "server",
+    429: "rate_limited",
+    500: "server",
+    502: "server",
+    503: "server",
+    504: "server",
+}
+_NOT_CONFIGURED = re.compile(r"\bno (?:\w+ )?(?:api key|base url)\b", re.I)
+
+
+def fallover_reason(exc: BaseException) -> str | None:
+    """Why this failure may fall over to a consented fallback provider:
+    "rate_limited" | "auth" | "payment" | "not_found" | "not_configured"
+    (no key/base URL for this provider) | "server" | "network", else None.
+    Immediate reasons (all but server/network) will not heal by retrying
+    the same provider; server/network get the existing one blip retry
+    first (brain/loop.py)."""
+    for e in _chain(exc):
+        status = _status(e)
+        if status in FALLOVER_STATUS:
+            return FALLOVER_STATUS[status]
+        if _network(e):
+            return "network"
+        if isinstance(e, ProviderError) and status is None and _NOT_CONFIGURED.search(str(e)):
+            return "not_configured"
+    return None
+
+
 def next_step(exc: BaseException) -> str | None:
     """What the user can do about a failed model call, in one sentence."""
     for e in _chain(exc):

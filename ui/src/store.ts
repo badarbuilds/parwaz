@@ -1,9 +1,12 @@
-// Client-side state for Phase 0. Settings + history persist in localStorage.
-// Phase 1: settings move to the brain config (config.toml / client.json via
-// the Tauri shell) and API keys to Windows Credential Manager — keys are
-// NEVER written here (see settings view; key values stay in memory only).
+// Client-side state. Settings persist in localStorage (instant, every
+// window) and sync to the host via invoke('save_settings', {settings})
+// debounced — the host writes config.toml/client.json for the brain and
+// keeps API keys in Windows Credential Manager. Keys are NEVER written
+// here. If the host command is missing (browser preview / older build)
+// the local copy still applies and the sync failure is only logged.
 
 export type Mode = 'dry-run' | 'background' | 'drive' | 'guide';
+export type Theme = 'light' | 'dark';
 
 export const MODES: { id: Mode; label: string; desc: string }[] = [
   { id: 'dry-run', label: 'Dry-run', desc: 'Plans the steps and shows where it would act. Clicks nothing.' },
@@ -13,6 +16,7 @@ export const MODES: { id: Mode; label: string; desc: string }[] = [
 ];
 
 export interface Settings {
+  theme: Theme;
   providerId: string;
   model: string;
   decider: string;
@@ -37,14 +41,30 @@ export interface Settings {
   shortcutOpen: string;
   startAtSignIn: boolean;
   checkUpdates: boolean;
-  keySavedFor: string[]; // provider ids with a key noted this session (no values)
+  /** Per-company fallback consent: consent key (e.g. "groq",
+   *  "openrouter:google") -> allowed. A fallback company receives the
+   *  screen ONLY when ticked here (brain provider_fallback_consent /
+   *  FREEFALL_PROVIDER_FALLBACK_CONSENT). Default: none allowed. */
+  fallbackConsent: Record<string, boolean>;
+  /** Spoken-reply route: 'off' | 'sapi' | 'edge:<voice>' | 'openai:<model>'
+   *  (brain FREEFALL_TTS). spokenReplies mirrors tts !== 'off'. */
+  tts: string;
+  /** Cloudflare account ID (identifier, not a secret). '' = unset. */
+  providerAccountId: string;
+  /** Advanced base-URL override for the selected provider. '' = catalog. */
+  baseUrl: string;
+  // Deprecated: Phase 0 persisted this and the UI claimed the key was saved.
+  // It never was (session memory only). Kept so old stores parse; always
+  // cleared on load/save. Phase 1: keys live in Windows Credential Manager.
+  keySavedFor: string[];
 }
 
 const DEFAULTS: Settings = {
+  theme: 'light', // light first, always — never follow the Windows theme
   providerId: 'gemini',
   model: '',
   decider: 'local',
-  stt: 'local',
+  stt: 'gemini', // same key as the planner; local Parakeet stays a choice
   sttLanguage: '',
   spokenReplies: false,
   defaultMode: 'dry-run',
@@ -65,6 +85,10 @@ const DEFAULTS: Settings = {
   shortcutOpen: 'Ctrl+Shift+Space',
   startAtSignIn: false,
   checkUpdates: true,
+  fallbackConsent: {},
+  tts: 'off',
+  providerAccountId: '',
+  baseUrl: '',
   keySavedFor: [],
 };
 
@@ -72,16 +96,71 @@ const SETTINGS_KEY = 'parwaz.settings.v1';
 const HISTORY_KEY = 'parwaz.history.v1';
 export const HISTORY_LIMIT = 100; // Badar's decision: keep the last 100 tasks
 
+/** Apply the theme to this window: <html data-theme="light|dark">. */
+export function applyTheme(theme: Theme): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+}
+
 export function loadSettings(): Settings {
+  let settings: Settings = { ...DEFAULTS };
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) return { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) };
+    if (raw) settings = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) };
   } catch { /* corrupted store: fall back to defaults */ }
-  return { ...DEFAULTS };
+  if (settings.theme !== 'dark') settings.theme = 'light';
+  settings.keySavedFor = []; // never claim a key survived a restart (see above)
+  if (!settings.fallbackConsent || typeof settings.fallbackConsent !== 'object') {
+    settings.fallbackConsent = {};
+  }
+  if (typeof settings.tts !== 'string' || !settings.tts) settings.tts = 'off';
+  settings.spokenReplies = settings.tts !== 'off';
+  applyTheme(settings.theme);
+  return settings;
+}
+
+let hostSyncTimer: number | undefined;
+let hostSyncWarned = false;
+
+/** Debounced save_settings to the host; local copy is already saved. */
+function syncSettingsToHost(s: Settings): void {
+  if (typeof window === 'undefined' || !('__TAURI__' in window)) return;
+  window.clearTimeout(hostSyncTimer);
+  const snapshot = { ...s, keySavedFor: [] as string[] };
+  hostSyncTimer = window.setTimeout(() => {
+    void import('./bridge').then(async ({ invokeRaw }) => {
+      const r = await invokeRaw('save_settings', { settings: snapshot });
+      if (!r.ok && !hostSyncWarned) {
+        hostSyncWarned = true;
+        console.warn('[parwaz] save_settings not accepted by host; settings kept locally', r.error);
+      }
+    });
+  }, 400);
 }
 
 export function saveSettings(s: Settings): void {
-  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(s)); } catch { /* storage full/blocked */ }
+  applyTheme(s.theme === 'dark' ? 'dark' : 'light');
+  s.spokenReplies = s.tts !== 'off';
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...s, keySavedFor: [] }));
+  } catch { /* storage full/blocked */ }
+  syncSettingsToHost(s);
+}
+
+// Every window imports this module (directly or via views/shared), so the
+// saved theme is applied before first render in main/command/companion/
+// settings alike — no view needs its own theme code. The storage listener
+// keeps already-open windows in sync when the theme changes in Settings.
+if (typeof window !== 'undefined') {
+  loadSettings();
+  window.addEventListener('storage', (e) => {
+    if (e.key !== SETTINGS_KEY) return;
+    try {
+      const next = JSON.parse(e.newValue ?? '{}') as Partial<Settings>;
+      applyTheme(next.theme === 'dark' ? 'dark' : 'light');
+    } catch { /* ignore malformed writes from other windows */ }
+  });
 }
 
 export interface HistoryItem {

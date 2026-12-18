@@ -22,7 +22,9 @@
 
 pub mod background;
 pub mod brain;
+pub mod fastpath;
 pub mod frame;
+pub mod ink;
 pub mod hooks;
 pub mod keys;
 pub mod uia;

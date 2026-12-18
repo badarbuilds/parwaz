@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assert one Parwaz version everywhere (Phase 0: 0.1.0).
+"""Assert one Parwaz version everywhere (0.1.1).
 
 Checks, relative to the app/ root (this file's parent's parent):
   - Cargo.toml            [workspace.package] version (fallback [package])
@@ -18,7 +18,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-EXPECTED = "0.1.0"
+EXPECTED = "0.1.1"
 ROOT = Path(__file__).resolve().parent.parent
 
 

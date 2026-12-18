@@ -34,6 +34,7 @@ const paths: Record<string, string> = {
   layers: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   pause: '<path d="M9 5v14M15 5v14"/>',
+  smile: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/>',
 };
 
 export type IconName = keyof typeof paths;

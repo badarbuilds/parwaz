@@ -1,9 +1,13 @@
 /* Surface layouts. Components come from components.css, values from tokens.css. */
 
 /* ---------- Main window ---------- */
-.main-view { height: 100%; display: flex; flex-direction: column; }
-.main-scroll { flex: 1; overflow-y: auto; padding: var(--sp-6); }
-.main-inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--sp-4); }
+.main-view { height: 100%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+/* min-height:0 is required: a column-flex child defaults to min-height:auto
+   and refuses to shrink below its content, so overflow-y:auto never engages. */
+.main-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: var(--sp-6); scrollbar-width: thin; scrollbar-color: var(--ink-3) transparent; }
+.main-scroll::-webkit-scrollbar { width: 10px; }
+.main-scroll::-webkit-scrollbar-thumb { background: var(--ink-3); border-radius: 5px; border: 3px solid transparent; background-clip: padding-box; }
+.main-inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
 .main-header { display: flex; align-items: center; gap: var(--sp-4); }
 .main-header .titles { flex: 1; min-width: 0; }
 .main-header h1 { font-family: var(--font-display); font-size: var(--text-display); line-height: var(--lh-display); font-weight: 600; letter-spacing: -0.01em; }
@@ -11,8 +15,8 @@
 .main-actions { display: flex; gap: var(--sp-2); align-items: center; }
 .mode-desc { color: var(--ink-2); font-size: var(--text-callout); min-height: var(--lh-callout); }
 .task-card { padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
-.task-input-row { display: flex; gap: var(--sp-2); align-items: center; }
-.task-input-row .field { height: 40px; font-size: 14px; }
+.task-input-row { display: flex; gap: var(--sp-2); align-items: center; min-width: 0; }
+.task-input-row .field { height: 40px; font-size: 14px; flex: 1; min-width: 0; }
 .chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 .step-log { display: flex; flex-direction: column; gap: 2px; }
 .step-log:empty { display: none; }
@@ -28,7 +32,7 @@
 .history-item .h-text { flex: 1; min-width: 0; }
 .history-item .h-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .history-item .h-meta { color: var(--ink-3); font-size: var(--text-caption); }
-.main-footer { padding: var(--sp-3) var(--sp-6); border-top: 1px solid var(--hairline); display: flex; align-items: center; gap: var(--sp-3); color: var(--ink-2); font-size: var(--text-callout); background: var(--surface); }
+.main-footer { padding: var(--sp-3) var(--sp-6); border-top: 1px solid var(--hairline); display: flex; align-items: center; gap: var(--sp-3); color: var(--ink-2); font-size: var(--text-callout); background: var(--surface); flex-wrap: wrap; flex: none; }
 .main-footer .spacer { flex: 1; }
 
 /* ---------- Command bar ---------- */
@@ -57,15 +61,20 @@
 body.view-companion, body.view-command { background: transparent; }
 
 /* ---------- Settings ---------- */
-.settings-view { height: 100%; display: flex; }
+/* Scroll contract: .settings-view is exactly the window height, the sidebar
+   and .settings-content each scroll independently. min-height/min-width:0 on
+   every flex child is what lets overflow-y:auto engage at 760x520. */
+.settings-view { height: 100%; min-height: 0; display: flex; overflow: hidden; background: var(--bg); }
 .settings-sidebar {
-  width: 208px; flex: none; background: var(--surface-sunken);
+  width: 208px; flex: none; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--surface-sunken);
   border-right: 1px solid var(--hairline); padding: var(--sp-4) var(--sp-3);
   display: flex; flex-direction: column; gap: 2px;
+  scrollbar-width: thin; scrollbar-color: var(--ink-3) transparent;
 }
 .settings-sidebar h1 { font-size: var(--text-title); font-weight: 600; padding: 0 var(--sp-2) var(--sp-3); }
 .tab-btn {
-  display: flex; align-items: center; gap: var(--sp-2); height: 36px;
+  display: flex; align-items: center; gap: var(--sp-2); min-height: 36px; flex: none;
   padding: 0 var(--sp-2); border-radius: var(--r-field); text-align: left;
   font-size: var(--text-body); font-weight: 500; color: var(--ink-2); width: 100%;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
@@ -73,19 +82,88 @@ body.view-companion, body.view-command { background: transparent; }
 .tab-btn svg { width: 16px; height: 16px; flex: none; }
 .tab-btn:hover { background: var(--surface-hover); color: var(--ink); }
 .tab-btn[aria-selected="true"] { background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: var(--shadow-card); }
-.sidebar-foot { margin-top: auto; display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2); }
-.settings-content { flex: 1; overflow-y: auto; padding: var(--sp-6); }
-.settings-inner { max-width: 640px; display: flex; flex-direction: column; animation: tab-in var(--dur-fast) var(--ease); }
+.sidebar-foot { margin-top: auto; padding-top: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+.sidebar-foot .buddy-row { display: flex; align-items: center; gap: var(--sp-2); padding: 0 var(--sp-2); }
+.theme-switch { display: flex; width: 100%; }
+.theme-switch button { flex: 1; justify-content: center; }
+.settings-content {
+  flex: 1; min-width: 0; min-height: 0;
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  padding: var(--sp-6); scroll-padding-top: var(--sp-4);
+}
+.settings-inner { max-width: 640px; min-width: 0; display: flex; flex-direction: column; padding-bottom: var(--sp-8); animation: tab-in var(--dur-fast) var(--ease); }
 @keyframes tab-in { from { opacity: 0; } }
 .settings-inner h2 { font-family: var(--font-display); font-size: 20px; line-height: 26px; font-weight: 600; margin-bottom: 4px; }
 .settings-sub { color: var(--ink-2); margin-bottom: var(--sp-4); }
-.provider-list { display: flex; flex-direction: column; gap: var(--sp-2); }
-.provider-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+
+/* Honest "not wired yet" banner (Voice = Phase 2, acting engine = Phase 1) */
+.phase-note {
+  display: flex; gap: var(--sp-2); align-items: flex-start;
+  padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-4);
+  background: var(--surface-sunken); border: 1px solid var(--hairline);
+  border-radius: var(--r-card); color: var(--ink-2);
+  font-size: var(--text-callout); line-height: var(--lh-callout);
+}
+.phase-note svg { width: 16px; height: 16px; flex: none; margin-top: 1px; color: var(--ink-2); }
+.phase-note strong { color: var(--ink); font-weight: 600; }
+
+/* Stacked setting: label + helper above, wide control below (never clipped) */
+.setting-stack { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); }
+.setting-stack .row-text, .setting-stack .setting-control { flex: none; } /* flex-basis is a width in .row, would be a height here */
+.setting-stack + .setting-stack, .row + .setting-stack, .setting-stack + .row { border-top: 1px solid var(--hairline); }
+.setting-control { width: min(320px, 100%); min-width: 0; flex: 0 1 320px; }
+.setting-control-wide { width: 100%; min-width: 0; }
+
+/* ---------- Model tab: provider list + inline setup ---------- */
+.provider-list { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.provider-group-title { font-size: var(--text-label); font-weight: 600; color: var(--ink-2); margin: var(--sp-5) 0 var(--sp-2); }
+.provider-group-title:first-child { margin-top: 0; }
+.provider-item { display: flex; flex-direction: column; min-width: 0; }
+.provider-item .radio-card { align-items: center; padding: 10px var(--sp-4); }
+.provider-item.is-open .radio-card { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.provider-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; min-width: 0; }
 .provider-name { font-weight: 600; font-size: var(--text-headline); }
-.provider-notes { color: var(--ink-2); font-size: var(--text-callout); line-height: var(--lh-callout); margin-top: 2px; }
-.key-row { display: flex; gap: var(--sp-2); align-items: center; }
-.key-row .field-wrap { flex: 1; }
+.provider-notes { display: block; color: var(--ink-2); font-size: var(--text-callout); line-height: var(--lh-callout); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.provider-chevron { flex: none; color: var(--ink-3); display: inline-flex; transition: transform var(--dur-fast) var(--ease); }
+.provider-chevron svg { width: 16px; height: 16px; }
+.provider-item.is-open .provider-chevron { transform: rotate(90deg); }
+/* Setup opens directly under the picked provider — no hunting, no long scroll */
+.provider-setup {
+  border: 1px solid var(--ink); border-top: none;
+  border-radius: 0 0 var(--r-card) var(--r-card);
+  background: var(--surface); padding: var(--sp-4);
+  display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0;
+  animation: tab-in var(--dur-fast) var(--ease);
+}
+.setup-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.setup-label { font-weight: 600; font-size: var(--text-headline); display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.setup-help { color: var(--ink-2); font-size: var(--text-callout); line-height: var(--lh-callout); }
+.setup-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+.key-row { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; min-width: 0; }
+.key-row .field-wrap { flex: 1 1 220px; min-width: 0; }
+.get-key-row { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.setup-facts { display: flex; flex-direction: column; gap: var(--sp-2); border-top: 1px solid var(--hairline); padding-top: var(--sp-3); }
+.setup-fact { display: flex; gap: var(--sp-2); align-items: flex-start; color: var(--ink-2); font-size: var(--text-callout); line-height: var(--lh-callout); }
+.setup-fact svg { width: 15px; height: 15px; flex: none; margin-top: 1px; }
+.setup-fact strong { color: var(--ink); font-weight: 600; }
+
 .about-hero { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--sp-2); padding: var(--sp-6) 0 var(--sp-4); }
 .about-hero h2 { font-size: var(--text-display); line-height: var(--lh-display); }
 .recorder { min-width: 168px; justify-content: center; }
 .recorder.recording { border-color: var(--accent); color: var(--accent); }
+
+/* Minimum settings window is 760x520 — keep every tab usable there */
+@media (max-width: 840px) {
+  .settings-sidebar { width: 176px; padding: var(--sp-3) var(--sp-2); }
+  .settings-content { padding: var(--sp-4); }
+  .main-scroll { padding: var(--sp-4); }
+  .main-footer { padding: var(--sp-3) var(--sp-4); }
+}
+
+/* Lane M integration fixes (headless QC): buddy must not flex-shrink in
+   headers/command row, the listening wave must honour [hidden], and the
+   header buddy's speech bubble (above the buddy) needs headroom. */
+.buddy-wrap { flex: none; }
+.wave[hidden] { display: none; }
+.main-header { margin-top: 54px; }
+.main-header .buddy-bubble, .about-hero .buddy-bubble { left: 0; transform: none; max-width: min(300px, 80vw); }

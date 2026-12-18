@@ -1,6 +1,6 @@
 [package]
 name = "parwaz-app"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Parwaz — talk, it clicks. Windows GUI voice-and-screen agent."
 license = "MIT"
@@ -18,6 +18,45 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
+# In-app auto-update from GitHub Releases (Lane D, fix round 1). The updater
+# verifies downloads against plugins.updater.pubkey in tauri.conf.json;
+# process provides relaunch() after an update installs. Both must also be
+# registered in lib.rs (coordinator snippet in packaging/UPDATER.md).
+# Exact-pinned to the newest releases that still accept the locked tauri
+# core 2.11.6 (updater >=2.13 / process >=2.4 require tauri ^2.12 and would
+# force a core bump mid-fix-round). Bump these together with tauri core,
+# and keep the JS packages (@tauri-apps/plugin-updater/process in
+# ui/package.json) on the same versions.
+tauri-plugin-updater = "=2.12.0"
+tauri-plugin-process = "=2.3.1"
+# External links in the default browser (Lane N). 2.5.0 is the newest
+# 2.x and requires tauri ^2.8.2, so it accepts the locked core 2.11.6
+# without a core bump. Capability: opener:default (http/https/mailto/
+# tel only); the host open_external_url command narrows to http(s).
+tauri-plugin-opener = "=2.5.0"
+# Session engine + Windows fast paths (Lane N wiring in lib.rs).
+parwaz-session.workspace = true
+freefall-windows.workspace = true
 # Exact-pinned in the workspace root (Lane A); inherit, do not re-pin.
 serde.workspace = true
 serde_json.workspace = true
+# Lane J (Credential Manager + settings bridge). Exact-pinned like the
+# workspace root; none of these constrain tauri core 2.11.6.
+# Settings file merge/serialise (config.toml). Already in Cargo.lock as
+# a transitive dep at this version.
+toml = "=1.2.3"
+# Provider test-connection ping only (one synthetic HTTPS request).
+# Blocking + tiny vs reqwest/tokio; no gzip/cookies. rustls without a
+# bundled provider: settings_bridge installs ring (already in the tree
+# via the updater's rustls), avoiding an aws-lc-rs C build on Windows CI.
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+# API keys in Windows Credential Manager (service "Parwaz", account =
+# provider id; src/secrets.rs). Windows-only target dep: non-Windows dev
+# builds use the in-memory fallback and never compile the keyring stack.
+# v1 feature = the classic Entry API; its platform stores are
+# target-gated upstream, so Windows pulls only keyring-core +
+# windows-native-keyring-store.
+[target.'cfg(windows)'.dependencies]
+keyring = "=4.2.0"

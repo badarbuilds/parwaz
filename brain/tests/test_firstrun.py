@@ -148,8 +148,8 @@ def test_serve_dictates_with_deepseek_only_when_it_is_the_planner(monkeypatch):
     assert any("deepseek:asr" in n for n in serve_notes(cfg)) and cfg.stt == "deepseek:asr"
     other = Config(provider="fake:demo", decider="local")  # voice never goes to a vendor the app did not name
     serve_notes(other)
-    assert other.stt == "off"  # no OpenAI key: off, not DeepSeek (public #1250)
-    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    assert other.stt == "off"  # no Groq key for the default STT: off, not DeepSeek (public #1250)
+    monkeypatch.setenv("GROQ_API_KEY", "x")  # the default STT (Groq Whisper) has its key: keep it
     cfg = Config(provider="deepseek:deepseek-flash", decider="local")
     serve_notes(cfg)
     assert cfg.stt == Config().stt
@@ -161,7 +161,7 @@ def test_serve_says_where_the_key_came_from(monkeypatch):
     monkeypatch.setenv("FREEFALL_APP_KEYS", "OPENROUTER_API_KEY")
     notes = serve_notes(Config(provider="openrouter:x/y", decider="local"))
     assert notes[-1] == "model openrouter:x/y uses OPENROUTER_API_KEY, from Freefall.app (Keychain)"
-    assert len(notes) == 2 and "push to talk is off" in notes[0]  # no OpenAI key for speech (public #1250)
+    assert len(notes) == 2 and "push to talk is off" in notes[0]  # no Groq key for speech (public #1250)
     assert not any("sk-or" in n for n in notes)
     monkeypatch.delenv("FREEFALL_APP_KEYS")
     assert serve_notes(Config(provider="openrouter:x/y", decider="local"))[-1].endswith("from this environment")
