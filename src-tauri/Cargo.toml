@@ -1,0 +1,23 @@
+[package]
+name = "parwaz-app"
+version = "0.1.0"
+edition = "2021"
+description = "Parwaz — talk, it clicks. Windows GUI voice-and-screen agent."
+license = "MIT"
+
+# Tauri v2 convention: library crate holds the app so mobile/entry shims can
+# reuse it; src/main.rs is a thin binary over parwaz_app_lib::run().
+[lib]
+name = "parwaz_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
+# Exact-pinned in the workspace root (Lane A); inherit, do not re-pin.
+serde.workspace = true
+serde_json.workspace = true

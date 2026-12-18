@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Default capability for all Parwaz windows. Custom app commands (show/hide windows) are not ACL-gated; plugin JS APIs are not used in Phase 0 (shortcut/tray are Rust-side).","identifier":"default","permissions":["core:default"],"windows":["main","command-bar","companion","settings"]}
