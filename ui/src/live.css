@@ -1,0 +1,44 @@
+/* Live mode (0.1.3, Lane D): Settings > Voice / Live section.
+   Composes only from tokens.css + the components.css kit (.card/.row/
+   .pill/.badge/.field/.segmented/.toggle/.btn). Light-first; dark comes
+   free from the token swap. No gradients, no glow, no emoji icons. */
+
+/* Status line under the Live toggle: pill + plain-English note. */
+.live-status-row {
+  display: flex; align-items: center; gap: var(--sp-2);
+  flex-wrap: wrap; min-width: 0;
+}
+.live-status-note { color: var(--ink-2); font-size: var(--text-callout); line-height: var(--lh-callout); }
+.live-status-note.is-error { color: var(--danger); }
+
+/* Live pill: same kit pill, accent dot while a session is up. */
+.pill-live { color: var(--ink); border-color: var(--hairline-strong); }
+.pill-live .dot { background: var(--accent); }
+
+/* Provider choice reuses .segmented; keep both choices on one line at
+   the 760px settings width, wrapping only if truly needed. */
+.live-provider-segmented { max-width: 100%; }
+
+/* Privacy facts: icon + text rows inside the Live card (same rhythm as
+   .setup-fact in app.css, with a hairline above the block). */
+.live-privacy {
+  display: flex; flex-direction: column; gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-top: 1px solid var(--hairline);
+}
+.live-privacy-title {
+  font-weight: 600; font-size: var(--text-headline); line-height: var(--lh-headline);
+}
+.live-privacy .setup-fact svg { color: var(--ink-2); }
+
+/* Mic picker row: select grows, Refresh stays put. */
+.live-mic-row { display: flex; gap: var(--sp-2); align-items: center; min-width: 0; }
+.live-mic-row .field { flex: 1 1 auto; min-width: 0; }
+.live-mic-row .btn { flex: none; }
+
+/* How-to keys line (click / right-click / Ctrl+Space / Esc Esc). */
+.live-keys {
+  display: flex; align-items: center; gap: var(--sp-2);
+  flex-wrap: wrap; color: var(--ink-2);
+  font-size: var(--text-callout); line-height: var(--lh-callout);
+}

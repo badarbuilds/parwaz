@@ -33,13 +33,29 @@
 //!   redacted in logging.rs before storage. See that module.
 //! - Events: `parwaz://session`, SessionEvent DTO with PascalCase
 //!   `kind` (Status/LogLine/ConsentRequest/ConfirmationRequest/Say/
-//!   Label/Step/BuddyTarget/BrainReady/TaskDone/TaskFailed) and
+//!   Label/Step/BuddyTarget/BrainReady/TaskDone/TaskFailed/
+//!   LiveStatus/LiveTranscript/LiveActivity/LiveAudioOut) and
 //!   camelCase fields. ConsentRequest/ConfirmationRequest carry the
 //!   card payload fields (provider/fallbacks or title/action/
 //!   timeoutMs) so cards are driven from these events; Drive consent
 //!   is a ConsentRequest with consentKind "drive" answered via
 //!   confirmation_answer/confirm_decision or consent_answer.
+//! - Live mode (0.1.3, ui/LIVE-CONTRACT.md): commands
+//!   start_live_session {source, provider, model, micDeviceId} /
+//!   stop_live_session {source} / get_live_state / list_mic_devices /
+//!   set_live_mic_device {deviceId}, all returning the LiveState DTO
+//!   (list_mic_devices returns [{id, label, isDefault}]); events on
+//!   `parwaz://live` ({kind: state|transcript|error|stopped, …}).
+//!   The mic (live_audio.rs, WASAPI) opens only after recipient
+//!   consent and the brain's live-on, streams 40 ms PCM16 24 kHz
+//!   chunks as GuiCommand::LiveAudioIn, and agent voice
+//!   (LiveAudioOut) plays back with flush on barge-in/off. Esc twice
+//!   (the session engine's global hook) ends Live brain-side; the
+//!   host stops audio and emits {kind:"stopped", reason:"esc-twice"}.
+//!   Lifecycle is logged with source "live"; transcripts and keys
+//!   are never logged.
 
+mod live_audio;
 mod logging;
 mod secrets;
 mod settings_bridge;
@@ -58,8 +74,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use parwaz_session::{
-    ConfirmMode, ConsentKind, GuiCommand, LogLevel, SessionConfig, SessionEvent, SessionHandle,
-    SessionState, SettingsSnapshot, TaskSource,
+    ConfirmMode, ConsentKind, GuiCommand, LiveRole, LiveState as SessionLiveState, LogLevel,
+    LogSource, SessionConfig, SessionEvent, SessionHandle, SessionState, SettingsSnapshot,
+    TaskSource,
 };
 
 use tauri::{
@@ -791,7 +808,7 @@ fn frontend_log(level: String, source: Option<String>, message: String, detail: 
 // ===========================================================================
 
 struct HostState {
-    session: Mutex<Option<SessionHandle>>,
+    session: Arc<Mutex<Option<SessionHandle>>>,
     task_seq: AtomicU64,
     /// Fallback companies approved on the last consent card (consent
     /// keys). Per-task approval: replaced on every consent_decision.
@@ -801,25 +818,201 @@ struct HostState {
     drive_consent_ids: Arc<Mutex<HashSet<String>>>,
     /// Bumped per buddy flight; a stale animation thread stops.
     flight_gen: Arc<AtomicU64>,
+    /// Live mode host state + audio (shared with the session-event
+    /// sink and the mic sink, which run on other threads).
+    live: Arc<LiveShared>,
 }
 
 impl HostState {
     fn new() -> Self {
         HostState {
-            session: Mutex::new(None),
+            session: Arc::new(Mutex::new(None)),
             task_seq: AtomicU64::new(0),
             fallback_consent: Mutex::new(Vec::new()),
             drive_consent_ids: Arc::new(Mutex::new(HashSet::new())),
             flight_gen: Arc::new(AtomicU64::new(0)),
+            live: Arc::new(LiveShared::new()),
         }
     }
 
     fn send(&self, cmd: GuiCommand) -> Result<(), String> {
-        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
-            Some(handle) => handle.send(cmd),
-            None => Err("Parwaz session is not running yet".into()),
+        send_gui(&self.session, cmd)
+    }
+}
+
+fn send_gui(session: &Arc<Mutex<Option<SessionHandle>>>, cmd: GuiCommand) -> Result<(), String> {
+    let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(handle) => handle.send(cmd),
+        None => Err("Parwaz session is not running yet".into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live mode host state (0.1.3)
+// ---------------------------------------------------------------------------
+
+/// Shared between Tauri commands, the session-event sink (session
+/// thread) and the mic sink (WASAPI capture thread).
+struct LiveShared {
+    state: Mutex<LiveHostState>,
+    audio: Mutex<live_audio::LiveAudio>,
+}
+
+impl LiveShared {
+    fn new() -> Self {
+        LiveShared {
+            state: Mutex::new(LiveHostState::default()),
+            audio: Mutex::new(live_audio::LiveAudio::new()),
         }
+    }
+}
+
+struct LiveHostState {
+    /// UI phase (ui/src/live.ts LivePhase): off | connecting |
+    /// listening | thinking | acting | speaking | waiting | error |
+    /// stopped.
+    phase: String,
+    provider: String,
+    model: Option<String>,
+    session_id: Option<String>,
+    mic_device_id: Option<String>,
+    started_at_ms: Option<i64>,
+    /// Why the user/host asked to stop ("buddy-click", "settings",
+    /// "settings-off", "esc-twice", …), for the stopped event/log.
+    stop_reason: Option<String>,
+    /// The end (stopped/error) event was already emitted, so the
+    /// engine's confirming LiveStatus Off does not emit a second one.
+    end_emitted: bool,
+    audio_started: bool,
+    warned_voice_rate: bool,
+}
+
+impl Default for LiveHostState {
+    fn default() -> Self {
+        LiveHostState {
+            phase: "off".into(),
+            provider: "gemini-live".into(),
+            model: None,
+            session_id: None,
+            mic_device_id: None,
+            started_at_ms: None,
+            stop_reason: None,
+            end_emitted: false,
+            audio_started: false,
+            warned_voice_rate: false,
+        }
+    }
+}
+
+fn live_phase_active(phase: &str) -> bool {
+    matches!(
+        phase,
+        "connecting" | "listening" | "thinking" | "acting" | "speaking" | "waiting"
+    )
+}
+
+/// LiveState return shape (ui/LIVE-CONTRACT.md), camelCase.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveStateDto {
+    active: bool,
+    phase: String,
+    provider: String,
+    model: Option<String>,
+    session_id: Option<String>,
+    mic_device_id: Option<String>,
+    started_at_ms: Option<i64>,
+}
+
+fn live_dto(state: &LiveHostState) -> LiveStateDto {
+    LiveStateDto {
+        active: live_phase_active(&state.phase),
+        phase: state.phase.clone(),
+        provider: state.provider.clone(),
+        model: state.model.clone(),
+        session_id: state.session_id.clone(),
+        mic_device_id: state.mic_device_id.clone(),
+        started_at_ms: state.started_at_ms,
+    }
+}
+
+fn live_dto_now(shared: &LiveShared) -> LiveStateDto {
+    let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    live_dto(&guard)
+}
+
+fn emit_live(app: &AppHandle, payload: serde_json::Value) {
+    let _ = app.emit("parwaz://live", payload);
+}
+
+/// Move the Live phase, emit the `parwaz://live` state event, and
+/// log listening/acting/speaking transitions (source "live", no
+/// transcript text ever). No-op (and no event) when already there,
+/// unless `force`.
+fn set_live_phase(app: &AppHandle, shared: &LiveShared, phase: &str, force: bool) {
+    let (changed, dto) = {
+        let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.phase != phase;
+        if changed {
+            guard.phase = phase.to_string();
+        }
+        (changed, live_dto(&guard))
+    };
+    if !changed && !force {
+        return;
+    }
+    if changed && matches!(phase, "listening" | "acting" | "speaking") {
+        logging::info("live", phase);
+    }
+    emit_live(
+        app,
+        serde_json::json!({
+            "kind": "state",
+            "phase": dto.phase,
+            "provider": dto.provider,
+            "model": dto.model,
+            "sessionId": dto.session_id,
+            "label": null,
+        }),
+    );
+}
+
+/// Stop mic + playback now. Safe when already stopped.
+fn stop_live_audio(shared: &LiveShared) {
+    shared
+        .audio
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stop();
+    shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .audio_started = false;
+}
+
+/// Flush queued agent voice (barge-in / interrupt / off).
+fn interrupt_live_audio(shared: &LiveShared) {
+    shared
+        .audio
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .interrupt_playback();
+}
+
+fn sanitize_live_source(source: Option<String>) -> String {
+    let cleaned: String = source
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "buddy-click".to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -828,7 +1021,18 @@ impl HostState {
 fn build_snapshot(
     state: &HostState,
 ) -> Result<(settings_bridge::Settings, SettingsSnapshot), String> {
-    let settings = settings_bridge::load_settings()?;
+    build_snapshot_from(state, settings_bridge::load_settings()?)
+}
+
+/// Same, from a caller-supplied settings copy. Live start uses this
+/// with the provider/model the UI asked for, so the brain env
+/// (FREEFALL_LIVE_PROVIDER / FREEFALL_GROUNDER) always matches the
+/// LiveStart spec even if the debounced save_settings has not landed
+/// yet — otherwise the grounder could add an unnamed company.
+fn build_snapshot_from(
+    state: &HostState,
+    settings: settings_bridge::Settings,
+) -> Result<(settings_bridge::Settings, SettingsSnapshot), String> {
     let mut env = secrets::env_for_brain().map_err(|e| e.0)?;
     // Presence signal for the brain's missing-key wording (names only).
     env.push((
@@ -946,9 +1150,20 @@ fn spawn_session(app: &AppHandle) {
     let sink_app = app.clone();
     let drive_ids = state.drive_consent_ids.clone();
     let flight_gen = state.flight_gen.clone();
+    let live_shared = state.live.clone();
+    let session_arc = state.session.clone();
     let handle = SessionHandle::spawn(
         cfg,
-        Box::new(move |event| on_session_event(&sink_app, &drive_ids, &flight_gen, event)),
+        Box::new(move |event| {
+            on_session_event(
+                &sink_app,
+                &drive_ids,
+                &flight_gen,
+                &live_shared,
+                &session_arc,
+                event,
+            )
+        }),
     );
     *state.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
 }
@@ -961,6 +1176,9 @@ fn freefall_protocol_url() -> String {
 
 fn shutdown_session(app: &AppHandle) {
     if let Some(state) = app.try_state::<HostState>() {
+        // Mic/speaker off first: quitting must never leave Live
+        // streaming while the session thread winds down.
+        stop_live_audio(&state.live);
         if let Some(handle) = state
             .session
             .lock()
@@ -974,13 +1192,16 @@ fn shutdown_session(app: &AppHandle) {
     }
 }
 
-/// Session event -> UI: the ONLY session event channel is
-/// `parwaz://session` (Lane M contract). Drive-consent ids are
+/// Session event -> UI: `parwaz://session` carries every event
+/// (Lane M contract); Live events additionally drive `parwaz://live`
+/// + the mic/speaker (ui/LIVE-CONTRACT.md). Drive-consent ids are
 /// recorded for answer routing; BuddyTarget flies the buddy host-side.
 fn on_session_event(
     app: &AppHandle,
     drive_ids: &Arc<Mutex<HashSet<String>>>,
     flight_gen: &Arc<AtomicU64>,
+    live: &Arc<LiveShared>,
+    session: &Arc<Mutex<Option<SessionHandle>>>,
     event: SessionEvent,
 ) {
     if let SessionEvent::ConsentRequest {
@@ -1001,14 +1222,418 @@ fn on_session_event(
         fly_buddy(app.clone(), *point, flight_gen.clone());
     }
     log_session_event(&event);
-    let _ = app.emit("parwaz://session", session_event_json(&event));
+    handle_live_session_event(app, live, session, &event);
+    let live_consent = live_consent_info(live);
+    let _ = app.emit(
+        "parwaz://session",
+        session_event_json(&event, live_consent.as_ref()),
+    );
+}
+
+/// Who Live is streaming to right now, for the recipient consent
+/// card. `None` when Live is not starting/active (typed-task cards
+/// keep the planner as primary, as before).
+struct LiveConsentInfo {
+    provider_id: String,
+    name: &'static str,
+    company: &'static str,
+    model: Option<String>,
+    key_provider: &'static str,
+}
+
+fn live_consent_info(live: &LiveShared) -> Option<LiveConsentInfo> {
+    let guard = live.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !live_phase_active(&guard.phase) {
+        return None;
+    }
+    let info = settings_bridge::live_provider_info(&guard.provider)?;
+    Some(LiveConsentInfo {
+        provider_id: guard.provider.clone(),
+        name: if info.id == "openai-realtime" {
+            "OpenAI Realtime"
+        } else {
+            "Gemini Live"
+        },
+        company: info.company,
+        model: guard.model.clone(),
+        key_provider: info.key_provider,
+    })
+}
+
+fn live_is_active(shared: &LiveShared) -> bool {
+    let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    live_phase_active(&guard.phase)
+}
+
+/// Map session events onto Live phase/audio/`parwaz://live`.
+/// Transcript text goes to the UI only, never to the log.
+fn handle_live_session_event(
+    app: &AppHandle,
+    live: &Arc<LiveShared>,
+    session: &Arc<Mutex<Option<SessionHandle>>>,
+    event: &SessionEvent,
+) {
+    match event {
+        SessionEvent::LiveStatus {
+            session_id,
+            state,
+            provider,
+            error,
+            ..
+        } => handle_live_status(
+            app,
+            live,
+            session,
+            session_id,
+            *state,
+            provider.as_deref(),
+            error.as_deref(),
+        ),
+        SessionEvent::LiveTranscript {
+            role,
+            text,
+            is_final,
+            ..
+        } => {
+            if !live_is_active(live) {
+                return;
+            }
+            emit_live(
+                app,
+                serde_json::json!({
+                    "kind": "transcript",
+                    "role": if *role == LiveRole::Agent { "assistant" } else { "user" },
+                    "text": text,
+                    "final": is_final,
+                }),
+            );
+            match role {
+                LiveRole::User if *is_final => set_live_phase(app, live, "thinking", false),
+                LiveRole::Agent => set_live_phase(app, live, "speaking", false),
+                _ => {}
+            }
+        }
+        SessionEvent::LiveActivity {
+            who,
+            active,
+            interrupted,
+            ..
+        } => {
+            if *interrupted {
+                // Barge-in: drop queued agent voice at once.
+                interrupt_live_audio(live);
+                logging::info("live", "interrupted (barge-in): playback cut");
+                if live_is_active(live) {
+                    set_live_phase(app, live, "listening", false);
+                }
+                return;
+            }
+            if !live_is_active(live) {
+                return;
+            }
+            match (who, active) {
+                (LiveRole::Agent, true) => set_live_phase(app, live, "speaking", false),
+                (LiveRole::User, true) => set_live_phase(app, live, "listening", false),
+                (LiveRole::Agent, false) => set_live_phase(app, live, "listening", false),
+                _ => {}
+            }
+        }
+        SessionEvent::LiveAudioOut {
+            pcm, sample_rate, ..
+        } => {
+            if !live_is_active(live) {
+                return; // voice after stop/off is dropped, never played
+            }
+            if *sample_rate != live_audio::LIVE_SAMPLE_RATE {
+                let mut guard = live.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.warned_voice_rate {
+                    guard.warned_voice_rate = true;
+                    logging::warn(
+                        "live",
+                        &format!(
+                            "agent voice sample_rate={sample_rate} (expected {}); playing as-is",
+                            live_audio::LIVE_SAMPLE_RATE
+                        ),
+                    );
+                }
+            }
+            let result = live
+                .audio
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .play_pcm(pcm);
+            if let Err(e) = result {
+                logging::debug("live", &format!("agent voice not played: {e}"));
+            }
+        }
+        // Existing events keep flowing inside Live and move the phase;
+        // they never end the session (ui/LIVE-CONTRACT.md).
+        SessionEvent::Say { .. } if live_is_active(live) => {
+            set_live_phase(app, live, "speaking", false);
+        }
+        SessionEvent::Step { text, .. } if live_is_active(live) => {
+            // Short action label only ("Opening Chrome", "click");
+            // step text never carries typed text by contract.
+            logging::info("live", &format!("acting: {text}"));
+            set_live_phase(app, live, "acting", false);
+        }
+        SessionEvent::Label { label, .. } if live_is_active(live) => {
+            let phase = match label.as_str() {
+                "Listening" => Some("listening"),
+                "Working" => Some("acting"),
+                "Waiting for you" | "Paused" => Some("waiting"),
+                _ => None,
+            };
+            if let Some(phase) = phase {
+                set_live_phase(app, live, phase, false);
+            }
+        }
+        SessionEvent::ConsentRequest { .. } | SessionEvent::ConfirmationRequest { .. }
+            if live_is_active(live) =>
+        {
+            set_live_phase(app, live, "waiting", false);
+        }
+        SessionEvent::TaskDone { .. } | SessionEvent::TaskFailed { .. } if live_is_active(live) => {
+            // A delegated task ending returns to Listening; Live and
+            // the stream continue until the user stops them.
+            set_live_phase(app, live, "listening", false);
+        }
+        _ => {}
+    }
+}
+
+fn handle_live_status(
+    app: &AppHandle,
+    live: &Arc<LiveShared>,
+    session: &Arc<Mutex<Option<SessionHandle>>>,
+    event_session_id: &str,
+    state: SessionLiveState,
+    provider_spec: Option<&str>,
+    error: Option<&str>,
+) {
+    // A stale status for another Live session (e.g. a refused
+    // second start) must not end the session that is running.
+    {
+        let guard = live.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = guard.session_id.as_deref() {
+            if current != event_session_id && live_phase_active(&guard.phase) {
+                logging::debug("live", "ignored status for another live session");
+                return;
+            }
+        }
+    }
+    // The brain may report a same-company fallback model; adopt the
+    // model it actually connected with.
+    if let Some(spec) = provider_spec {
+        if let Some((vendor, model)) = spec.split_once(':') {
+            let mut guard = live.state.lock().unwrap_or_else(|e| e.into_inner());
+            if vendor == guard.provider && !model.is_empty() {
+                guard.model = Some(model.to_string());
+            }
+        }
+    }
+    match state {
+        SessionLiveState::Starting => set_live_phase(app, live, "connecting", false),
+        SessionLiveState::Listening => {
+            set_live_phase(app, live, "listening", false);
+            // Consent passed and the brain is live: only now open the
+            // mic, so nothing is captured before the user agreed.
+            start_live_audio(app, live, session);
+        }
+        SessionLiveState::UserSpeaking => set_live_phase(app, live, "listening", false),
+        SessionLiveState::AgentSpeaking => set_live_phase(app, live, "speaking", false),
+        SessionLiveState::Stopping => {
+            interrupt_live_audio(live);
+            logging::debug("live", "stopping (waiting for brain)");
+        }
+        SessionLiveState::Off => {
+            stop_live_audio(live);
+            let (end_emitted, stop_reason) = {
+                let guard = live.state.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.end_emitted, guard.stop_reason.clone())
+            };
+            if end_emitted {
+                // stop_live_session already told the UI; settle to off.
+                let mut guard = live.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.phase = "off".into();
+                guard.session_id = None;
+                guard.started_at_ms = None;
+                return;
+            }
+            let esc = error.is_some_and(|e| e.contains("Esc twice"));
+            if esc {
+                logging::info("live", "stopped reason=esc-twice");
+                finish_live(live, "stopped");
+                emit_live(
+                    app,
+                    serde_json::json!({ "kind": "stopped", "reason": "esc-twice", "message": null }),
+                );
+            } else if let Some(message) = error {
+                logging::error("live", &format!("live ended with error: {message}"));
+                finish_live(live, "error");
+                emit_live(
+                    app,
+                    serde_json::json!({ "kind": "error", "message": message, "code": "live-ended" }),
+                );
+            } else {
+                let reason = stop_reason.unwrap_or_else(|| "host".to_string());
+                logging::info("live", &format!("stopped reason={reason}"));
+                finish_live(live, "stopped");
+                emit_live(
+                    app,
+                    serde_json::json!({ "kind": "stopped", "reason": reason, "message": null }),
+                );
+            }
+        }
+        SessionLiveState::Failed => {
+            stop_live_audio(live);
+            let message = error.unwrap_or("Live mode did not start").to_string();
+            logging::error("live", &format!("failed: {message}"));
+            finish_live(live, "error");
+            emit_live(
+                app,
+                serde_json::json!({ "kind": "error", "message": message, "code": "live-failed" }),
+            );
+        }
+    }
+}
+
+/// Settle host Live state at an end phase and mark the end event as
+/// emitted (the engine's confirming Off must not re-emit it).
+fn finish_live(live: &LiveShared, phase: &str) {
+    {
+        let mut guard = live.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.phase = phase.to_string();
+        guard.end_emitted = true;
+        guard.session_id = None;
+        guard.started_at_ms = None;
+    }
+    // No state event here: the stopped/error event that follows is
+    // what the UI settles on; a state event would fight its timer.
+}
+
+/// Open mic + speaker for the running Live session. On failure the
+/// session is stopped brain-side too — Live without a mic must not
+/// keep streaming the screen.
+fn start_live_audio(
+    app: &AppHandle,
+    live: &Arc<LiveShared>,
+    session: &Arc<Mutex<Option<SessionHandle>>>,
+) {
+    let mic_device_id = {
+        let guard = live.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.audio_started || !live_phase_active(&guard.phase) {
+            return;
+        }
+        guard.mic_device_id.clone()
+    };
+    let config = live_audio::LiveAudioConfig {
+        input_device_id: mic_device_id,
+        output_device_id: None,
+        chunk_ms: live_audio::DEFAULT_CHUNK_MS, // 40 ms, well under the 100 ms cap
+        barge_in: live_audio::BargeInConfig::default(),
+    };
+    let sink = live_audio_sink(app.clone(), live.clone(), session.clone());
+    let result = live
+        .audio
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .start(config, sink);
+    match result {
+        Ok(()) => {
+            live.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .audio_started = true;
+            logging::info("live", "microphone open (40 ms chunks, PCM16 24 kHz)");
+        }
+        Err(e) => {
+            let message = e.to_string();
+            logging::error(
+                "live",
+                &format!("microphone could not open kind={}: {message}", e.kind()),
+            );
+            finish_live(live, "error");
+            emit_live(
+                app,
+                serde_json::json!({ "kind": "error", "message": message, "code": e.kind() }),
+            );
+            let _ = send_gui(session, GuiCommand::LiveStop);
+        }
+    }
+}
+
+/// Mic sink (WASAPI capture thread: must not block). Chunks go to
+/// the session thread as LiveAudioIn; the engine drops them unless
+/// Live is on and never buffers them. Local barge-in has already cut
+/// playback in live_audio; forward it as a session interrupt so the
+/// running action batch cancels too.
+fn live_audio_sink(
+    app: AppHandle,
+    live: Arc<LiveShared>,
+    session: Arc<Mutex<Option<SessionHandle>>>,
+) -> live_audio::LiveAudioSink {
+    Arc::new(move |event: live_audio::LiveAudioEvent| match event {
+        live_audio::LiveAudioEvent::MicChunk(pcm) => {
+            // <=100 ms per chunk so other GUI commands never starve
+            // (40 ms by config; split defensively anyway).
+            for chunk in pcm.chunks(4800) {
+                let _ = send_gui(
+                    &session,
+                    GuiCommand::LiveAudioIn {
+                        pcm: chunk.to_vec(),
+                    },
+                );
+            }
+        }
+        live_audio::LiveAudioEvent::BargeIn => {
+            logging::info("live", "barge-in: playback cut, interrupting action");
+            let _ = send_gui(&session, GuiCommand::LiveInterrupt);
+            if live_is_active(&live) {
+                set_live_phase(&app, &live, "listening", false);
+            }
+        }
+        live_audio::LiveAudioEvent::DeviceFallback { .. } => {
+            logging::warn(
+                "live",
+                "saved microphone unavailable; using the system default microphone",
+            );
+        }
+        live_audio::LiveAudioEvent::StreamError(e) => {
+            // Never stop the streams from inside their own callback.
+            let app = app.clone();
+            let live = live.clone();
+            let session = session.clone();
+            std::thread::spawn(move || {
+                let message = e.to_string();
+                logging::error(
+                    "live",
+                    &format!("audio stream failed kind={}: {message}", e.kind()),
+                );
+                stop_live_audio(&live);
+                if live_is_active(&live) {
+                    finish_live(&live, "error");
+                    emit_live(
+                        &app,
+                        serde_json::json!({
+                            "kind": "error",
+                            "message": format!("{message} Live was stopped."),
+                            "code": e.kind(),
+                        }),
+                    );
+                }
+                let _ = send_gui(&session, GuiCommand::LiveStop);
+            });
+        }
+        live_audio::LiveAudioEvent::MicLevel(_) | live_audio::LiveAudioEvent::PlaybackLevel(_) => {}
+    })
 }
 
 /// Session event -> structured log. Only short kinds/results are
-/// recorded: task text, Say text, consent/confirmation summaries
-/// and TaskDone summaries are content and never logged. LogLine
-/// messages are diagnostics by contract (no keys/titles/screen
-/// content) and are redacted again in logging.rs.
+/// recorded: task text, Say text, consent/confirmation summaries,
+/// Live transcripts and TaskDone summaries are content and never
+/// logged. LogLine messages are diagnostics by contract (no
+/// keys/titles/screen content) and are redacted again in logging.rs.
 fn log_session_event(event: &SessionEvent) {
     match event {
         SessionEvent::LogLine {
@@ -1017,11 +1642,20 @@ fn log_session_event(event: &SessionEvent) {
             message,
         } => {
             let level = match level {
+                LogLevel::Debug => logging::Level::Debug,
                 LogLevel::Info => logging::Level::Info,
                 LogLevel::Warn => logging::Level::Warn,
                 LogLevel::Error => logging::Level::Error,
             };
-            logging::log(level, source.as_str(), message, None);
+            // Engine Live lifecycle lines ride LogSource::Voice; file
+            // them under "live" so the Logs filter shows the whole
+            // Live story in one place.
+            let source = if *source == LogSource::Voice && message.starts_with("live") {
+                "live"
+            } else {
+                source.as_str()
+            };
+            logging::log(level, source, message, None);
         }
         SessionEvent::Status {
             state: SessionState::Failed { reason },
@@ -1031,6 +1665,7 @@ fn log_session_event(event: &SessionEvent) {
                 SessionState::Idle => "idle",
                 SessionState::Starting => "starting",
                 SessionState::Running { .. } => "running",
+                SessionState::Live { .. } => "live",
                 SessionState::Stopping => "stopping",
                 SessionState::Stopped => "stopped",
                 SessionState::Failed { .. } => "failed",
@@ -1073,6 +1708,13 @@ fn log_session_event(event: &SessionEvent) {
         }
         // Say / Label carry spoken/status content; not logged.
         SessionEvent::Say { .. } | SessionEvent::Label { .. } => {}
+        // Live lifecycle/errors are logged in handle_live_status /
+        // set_live_phase with source "live"; transcripts and audio
+        // are content and never logged.
+        SessionEvent::LiveStatus { .. }
+        | SessionEvent::LiveTranscript { .. }
+        | SessionEvent::LiveActivity { .. }
+        | SessionEvent::LiveAudioOut { .. } => {}
     }
 }
 
@@ -1082,13 +1724,17 @@ fn log_session_event(event: &SessionEvent) {
 /// fields.
 /// ConsentRequest/ConfirmationRequest also carry the cards.ts payload
 /// fields so the UI drives cards from these events alone.
-fn session_event_json(event: &SessionEvent) -> serde_json::Value {
+fn session_event_json(
+    event: &SessionEvent,
+    live_consent: Option<&LiveConsentInfo>,
+) -> serde_json::Value {
     match event {
         SessionEvent::Status { state } => {
             let (name, task_id, reason) = match state {
                 SessionState::Idle => ("idle", None, None),
                 SessionState::Starting => ("starting", None, None),
                 SessionState::Running { task_id } => ("running", Some(task_id.as_str()), None),
+                SessionState::Live { session_id } => ("live", Some(session_id.as_str()), None),
                 SessionState::Stopping => ("stopping", None, None),
                 SessionState::Stopped => ("stopped", None, None),
                 SessionState::Failed { reason } => ("failed", None, Some(reason.as_str())),
@@ -1101,7 +1747,7 @@ fn session_event_json(event: &SessionEvent) -> serde_json::Value {
             message,
         } => serde_json::json!({
             "kind": "LogLine", "type": "LogLine",
-            "level": match level { LogLevel::Info => "info", LogLevel::Warn => "warn", LogLevel::Error => "error" },
+            "level": level.as_str(),
             "source": source.as_str(),
             "message": message,
         }),
@@ -1127,7 +1773,7 @@ fn session_event_json(event: &SessionEvent) -> serde_json::Value {
             kind: ConsentKind::RecipientDisclosure,
             summary,
         } => {
-            let mut payload = consent_card_payload(request_id, summary);
+            let mut payload = consent_card_payload(request_id, summary, live_consent);
             payload["kind"] = serde_json::json!("recipient_disclosure");
             payload["type"] = serde_json::json!("ConsentRequest");
             payload["consentKind"] = serde_json::json!("recipient_disclosure");
@@ -1177,6 +1823,58 @@ fn session_event_json(event: &SessionEvent) -> serde_json::Value {
         SessionEvent::TaskFailed { task_id, reason } => {
             serde_json::json!({ "kind": "TaskFailed", "type": "TaskFailed", "taskId": task_id, "reason": reason })
         }
+        SessionEvent::LiveStatus {
+            session_id,
+            state,
+            provider,
+            fps,
+            audio_rate,
+            error,
+        } => serde_json::json!({
+            "kind": "LiveStatus", "type": "LiveStatus",
+            "sessionId": session_id,
+            "state": state.as_str(),
+            "provider": provider,
+            "fps": fps,
+            "audioRate": audio_rate,
+            "error": error,
+        }),
+        SessionEvent::LiveTranscript {
+            session_id,
+            role,
+            text,
+            is_final,
+        } => serde_json::json!({
+            "kind": "LiveTranscript", "type": "LiveTranscript",
+            "sessionId": session_id,
+            "role": role.as_str(),
+            "text": text,
+            "final": is_final,
+        }),
+        SessionEvent::LiveActivity {
+            session_id,
+            who,
+            active,
+            interrupted,
+        } => serde_json::json!({
+            "kind": "LiveActivity", "type": "LiveActivity",
+            "sessionId": session_id,
+            "who": who.as_str(),
+            "active": active,
+            "interrupted": interrupted,
+        }),
+        // Agent voice is played host-side; the session channel only
+        // carries its shape, never the PCM bytes.
+        SessionEvent::LiveAudioOut {
+            session_id,
+            pcm,
+            sample_rate,
+        } => serde_json::json!({
+            "kind": "LiveAudioOut", "type": "LiveAudioOut",
+            "sessionId": session_id,
+            "bytes": pcm.len(),
+            "sampleRate": sample_rate,
+        }),
     }
 }
 
@@ -1200,10 +1898,46 @@ fn provider_display(id: &str) -> (&'static str, &'static str) {
 /// cards.ts ConsentRequest payload for recipient disclosure. The
 /// fallback list mirrors the brain's DEFAULT_PROVIDER_FALLBACKS
 /// companies; each needs its own tick and is approved per task only.
-fn consent_card_payload(request_id: &str, summary: &str) -> serde_json::Value {
+fn consent_card_payload(
+    request_id: &str,
+    summary: &str,
+    live: Option<&LiveConsentInfo>,
+) -> serde_json::Value {
     let settings = settings_bridge::load_settings().unwrap_or_default();
-    let primary = settings.provider_id.clone();
-    let (name, company) = provider_display(&primary);
+    // Inside Live the stream recipient is the primary company the
+    // card must name (the engine summary names every recipient,
+    // planner/decider included); typed tasks keep the planner.
+    let (primary, name, company, model, local) = match live {
+        Some(live) => (
+            live.provider_id.clone(),
+            live.name.to_string(),
+            live.company.to_string(),
+            live.model.clone().unwrap_or_default(),
+            false,
+        ),
+        None => {
+            let primary = settings.provider_id.clone();
+            let (name, company) = provider_display(&primary);
+            (
+                primary.clone(),
+                if name.is_empty() {
+                    primary.clone()
+                } else {
+                    name.to_string()
+                },
+                if company.is_empty() {
+                    primary.clone()
+                } else {
+                    company.to_string()
+                },
+                settings_bridge::effective_model(&settings),
+                primary == "demo",
+            )
+        }
+    };
+    // Planner fallback ticks; the Live key provider is not offered
+    // again as a fallback (its company is already the primary).
+    let live_key_provider = live.map(|l| l.key_provider);
     let fallbacks: Vec<serde_json::Value> = [
         "gemini",
         "groq",
@@ -1213,26 +1947,46 @@ fn consent_card_payload(request_id: &str, summary: &str) -> serde_json::Value {
         "ovh",
     ]
     .into_iter()
-    .filter(|id| *id != primary)
+    .filter(|id| *id != settings.provider_id && Some(*id) != live_key_provider)
     .map(|id| {
         let (name, company) = provider_display(id);
         serde_json::json!({ "id": id, "name": name, "company": company })
     })
     .collect();
+    let what_sent: Vec<&str> = if live.is_some() {
+        vec![
+            "Your microphone audio, continuously while Live is on",
+            "Your screen, as frames while Live is on",
+            "Password fields are never read or sent",
+        ]
+    } else {
+        vec!["A screenshot of your screen", "Your task text"]
+    };
     serde_json::json!({
         "requestId": request_id,
         "provider": {
             "id": primary,
-            "name": if name.is_empty() { primary.as_str() } else { name },
-            "company": if company.is_empty() { primary.as_str() } else { company },
-            "model": settings_bridge::effective_model(&settings),
-            "local": primary == "demo",
+            "name": name,
+            "company": company,
+            "model": model,
+            "local": local,
+            "privacyNote": if live.is_some() {
+                "Live streams until you click the buddy again or press Esc twice."
+            } else {
+                ""
+            },
         },
         "fallbacks": fallbacks,
         "taskSummary": summary,
-        "whatSent": ["A screenshot of your screen", "Your task text"],
+        "whatSent": what_sent,
         "scope": "screen",
         "allowAlways": true,
+        // Extra for Live-aware surfaces; cards.ts ignores it today.
+        "liveProvider": live.map(|l| serde_json::json!({
+            "id": l.provider_id,
+            "company": l.company,
+            "model": l.model,
+        })),
     })
 }
 
@@ -1390,8 +2144,13 @@ fn start_task(
 }
 
 #[tauri::command]
-fn stop_task(state: tauri::State<'_, HostState>) -> Result<(), String> {
+fn stop_task(app: AppHandle, state: tauri::State<'_, HostState>) -> Result<(), String> {
     logging::info("session", "task stop requested");
+    if live_is_active(&state.live) {
+        // StopTask during Live ends Live in the engine; mirror it
+        // host-side so the mic stops now, not on the confirming event.
+        stop_live_host(&app, &state, "host");
+    }
     state.send(GuiCommand::StopTask).map_err(|e| {
         logging::warn("session", &format!("stop failed: {e}"));
         e
@@ -1405,12 +2164,414 @@ fn set_mode(state: tauri::State<'_, HostState>, mode: String) -> Result<(), Stri
     state.send(GuiCommand::SetMode { mode })
 }
 
+// ---------------------------------------------------------------------------
+// Live mode commands (ui/LIVE-CONTRACT.md)
+// ---------------------------------------------------------------------------
+
+/// Host-side Live stop bookkeeping shared by stop_live_session and
+/// stop_task: mic/speaker off now, phase stopped, stopped event out.
+/// The engine's confirming LiveStatus Off then settles silently.
+/// Returns false when Live was not active (idempotent stop).
+fn stop_live_host(app: &AppHandle, state: &HostState, reason: &str) -> bool {
+    let was_active = {
+        let mut guard = state.live.state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_active = live_phase_active(&guard.phase);
+        if was_active {
+            guard.phase = "stopped".into();
+            guard.stop_reason = Some(reason.to_string());
+            guard.end_emitted = true;
+        }
+        was_active
+    };
+    stop_live_audio(&state.live);
+    if was_active {
+        logging::info("live", &format!("stopped reason={reason}"));
+        emit_live(
+            app,
+            serde_json::json!({ "kind": "stopped", "reason": reason, "message": null }),
+        );
+    }
+    was_active
+}
+
+/// start_live_session {source, provider, model, micDeviceId} ->
+/// LiveState (phase "connecting"; `parwaz://live` state events own
+/// the phase from there). Rejects with a human-readable message when
+/// Live cannot start (no key, no microphone, bad provider/model).
+/// The recipient consent card (engine) still gates the first frame;
+/// the mic opens only after consent + brain live-on.
+#[tauri::command]
+fn start_live_session(
+    app: AppHandle,
+    state: tauri::State<'_, HostState>,
+    source: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    mic_device_id: Option<String>,
+) -> Result<LiveStateDto, String> {
+    let source = sanitize_live_source(source);
+    if live_is_active(&state.live) {
+        logging::debug("live", "start requested while already on; keeping session");
+        return Ok(live_dto_now(&state.live));
+    }
+    let settings = settings_bridge::load_settings().map_err(|e| {
+        logging::error("live", &format!("start failed: {e}"));
+        e
+    })?;
+    let provider_id = provider
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| settings.live_provider.clone());
+    let info = settings_bridge::live_provider_info(&provider_id).ok_or_else(|| {
+        logging::warn("live", &format!("start refused: unknown provider {provider_id}"));
+        format!("Unknown Live provider \"{provider_id}\". Pick Gemini Live or OpenAI Realtime in Settings.")
+    })?;
+    let model_override = match model.as_deref() {
+        Some(m) if !m.trim().is_empty() => {
+            Some(settings_bridge::clean_live_model(info.id, m).map_err(|e| {
+                logging::warn("live", "start refused: bad model override");
+                e
+            })?)
+        }
+        _ => None,
+    };
+    let effective_model =
+        settings_bridge::live_model(&settings, info.id, model_override.as_deref());
+    // Key gate before anything streams: the existing Credential
+    // Manager key (gemini/openai) is injected into the brain env by
+    // build_snapshot_from -> secrets::env_for_brain
+    // (GEMINI_API_KEY/GOOGLE_API_KEY, OPENAI_API_KEY).
+    match secrets::has_key(info.key_provider) {
+        Ok(true) => {}
+        Ok(false) => {
+            logging::error(
+                "live",
+                &format!(
+                    "start refused: no {} key saved (provider={})",
+                    info.key_provider, info.id
+                ),
+            );
+            return Err(format!(
+                "No {} API key saved yet. Add it in Settings > Model, then start Live again.",
+                info.company
+            ));
+        }
+        Err(e) => {
+            logging::error("live", &format!("start failed: key store: {}", e.0));
+            return Err(e.0);
+        }
+    }
+    // Voice-stays-local gate (brain refuses Live when STT is a local
+    // model, because Live streams the mic to the live company):
+    // fail here with the actionable version instead.
+    let stt = settings_bridge::stt_spec(&settings);
+    if stt.starts_with("parakeet:")
+        || stt.starts_with("canary:")
+        || stt.starts_with("whisper:")
+        || stt == "whisper-local"
+    {
+        logging::error(
+            "live",
+            "start refused: voice stays local (local speech model in Settings)",
+        );
+        return Err(format!(
+            "Live streams your voice to {}, but Settings keeps voice on this PC (local speech).              Pick a cloud speech option in Settings > Voice to use Live, or keep one-shot voice.",
+            info.company
+        ));
+    }
+    // Microphone preflight (list only; the stream opens after
+    // consent). An empty list is a hard no; a list error is logged
+    // and the open is still attempted once Live is on.
+    match live_audio::list_input_devices() {
+        Ok(devices) if devices.is_empty() => {
+            logging::error("live", "start refused: no microphone found");
+            return Err(
+                "No microphone was found. Connect one, or right-click the buddy to type instead."
+                    .into(),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            logging::warn(
+                "live",
+                &format!("microphone list failed kind={}: {e}", e.kind()),
+            );
+            if e.kind() == "unsupported" {
+                return Err(e.to_string());
+            }
+        }
+    }
+    let mic_device_id = mic_device_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            let saved = settings.live_mic_device_id.trim().to_string();
+            if saved.is_empty() {
+                state
+                    .live
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mic_device_id
+                    .clone()
+            } else {
+                Some(saved)
+            }
+        });
+    // Snapshot env must match the requested provider/model exactly
+    // (grounder pin included), even ahead of the debounced settings
+    // save. The file itself is not rewritten here.
+    let mut effective_settings = settings.clone();
+    effective_settings.live_provider = info.id.to_string();
+    effective_settings
+        .live_models
+        .insert(info.id.to_string(), effective_model.clone());
+    let (_, snapshot) = build_snapshot_from(&state, effective_settings.clone()).map_err(|e| {
+        logging::error("live", &format!("start failed: {e}"));
+        e
+    })?;
+    state
+        .send(GuiCommand::SettingsSnapshot(snapshot))
+        .map_err(|e| {
+            logging::error("live", &format!("start failed: {e}"));
+            e
+        })?;
+    let mode_name = settings.default_mode.clone();
+    let mode = parwaz_session::mode_from_str(&mode_name).unwrap_or(parwaz_session::Mode::DryRun);
+    let seq = state.task_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let session_id = format!("live-{millis}-{seq}");
+    let spec = format!("{}:{}", info.id, effective_model);
+    {
+        let mut guard = state.live.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.phase = "connecting".into();
+        guard.provider = info.id.to_string();
+        guard.model = Some(effective_model.clone());
+        guard.session_id = Some(session_id.clone());
+        guard.mic_device_id = mic_device_id.clone();
+        guard.started_at_ms = Some(millis as i64);
+        guard.stop_reason = None;
+        guard.end_emitted = false;
+        guard.audio_started = false;
+        guard.warned_voice_rate = false;
+    }
+    // Lifecycle log (source "live"): provider/model/mic/source plus
+    // the consent-relevant pins. Mic device id itself is not logged.
+    logging::info(
+        "live",
+        &format!(
+            "started provider={} model={} mic={} source={} company={} mode={} decider={} grounder={}",
+            info.id,
+            effective_model,
+            if mic_device_id.is_some() {
+                "custom"
+            } else {
+                "default"
+            },
+            source,
+            info.company,
+            mode_name,
+            if effective_settings.decider.trim().is_empty()
+                || effective_settings.decider == "local"
+                || effective_settings.decider == "hosted"
+            {
+                "local"
+            } else {
+                "settings"
+            },
+            {
+                let g = settings_bridge::live_grounder_spec(&effective_settings);
+                if g.is_empty() { "none" } else { g }
+            },
+        ),
+    );
+    if !settings.live_enabled {
+        // The command itself is the explicit click/press the contract
+        // requires; the Settings toggle may simply not have synced
+        // to the host file yet. Recipient consent still gates audio.
+        logging::warn(
+            "live",
+            "explicit start while liveEnabled=false in host settings (sync lag?); consent card still gates streaming",
+        );
+    }
+    set_live_phase(&app, &state.live, "connecting", true);
+    state
+        .send(GuiCommand::LiveStart {
+            session_id,
+            mode,
+            // Drive consent is asked by the engine card in Drive mode;
+            // never persisted always-on.
+            drive_consent: false,
+            target_app: None,
+            // Named spec: recipient consent names the company and can
+            // be remembered (provider: None would ask every time).
+            provider: Some(spec),
+            speak: true,
+        })
+        .map_err(|e| {
+            logging::error("live", &format!("start failed: {e}"));
+            finish_live(&state.live, "error");
+            e
+        })?;
+    Ok(live_dto_now(&state.live))
+}
+
+/// stop_live_session {source} -> LiveState active:false. Idempotent:
+/// stopping when already off succeeds. The mic stops host-side at
+/// once; if the session thread cannot be reached the command
+/// rejects so the UI never claims "off" unconfirmed.
+#[tauri::command]
+fn stop_live_session(
+    app: AppHandle,
+    state: tauri::State<'_, HostState>,
+    source: Option<String>,
+) -> Result<LiveStateDto, String> {
+    let source = sanitize_live_source(source);
+    let was_active = stop_live_host(&app, &state, &source);
+    if was_active {
+        state.send(GuiCommand::LiveStop).map_err(|e| {
+            logging::error("live", &format!("stop not delivered: {e}"));
+            e
+        })?;
+    } else {
+        // Already off host-side; still nudge the engine in case its
+        // view differs, but never fail an idempotent stop for it.
+        let _ = state.send(GuiCommand::LiveStop);
+        let mut guard = state.live.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.phase != "error" {
+            guard.phase = "off".into();
+        }
+        guard.session_id = None;
+        guard.started_at_ms = None;
+    }
+    Ok(live_dto_now(&state.live))
+}
+
+/// get_live_state {} -> LiveState. Companion adopts a running
+/// session on load; Settings paints its status pill from this.
+#[tauri::command]
+fn get_live_state(state: tauri::State<'_, HostState>) -> LiveStateDto {
+    let dto = live_dto_now(&state.live);
+    if dto.session_id.is_none() && !dto.active {
+        // Never started (or settled): report the Settings choice so
+        // the pill/picker paint the right provider/model/mic.
+        if let Ok(settings) = settings_bridge::load_settings() {
+            return LiveStateDto {
+                provider: settings.live_provider.clone(),
+                model: Some(settings_bridge::live_model(
+                    &settings,
+                    &settings.live_provider,
+                    None,
+                )),
+                mic_device_id: {
+                    let saved = settings.live_mic_device_id.trim().to_string();
+                    if saved.is_empty() {
+                        dto.mic_device_id.clone()
+                    } else {
+                        Some(saved)
+                    }
+                },
+                ..dto
+            };
+        }
+    }
+    dto
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MicDeviceDto {
+    id: String,
+    label: String,
+    is_default: bool,
+}
+
+/// list_mic_devices {} -> [{id, label, isDefault}] (bare array).
+#[tauri::command]
+fn list_mic_devices() -> Result<Vec<MicDeviceDto>, String> {
+    live_audio::list_input_devices()
+        .map(|devices| {
+            devices
+                .into_iter()
+                .map(|d| MicDeviceDto {
+                    id: d.id,
+                    label: d.name,
+                    is_default: d.is_default,
+                })
+                .collect()
+        })
+        .map_err(|e| {
+            logging::warn(
+                "live",
+                &format!("microphone list failed kind={}: {e}", e.kind()),
+            );
+            e.to_string()
+        })
+}
+
+/// set_live_mic_device {deviceId} -> LiveState. Applies to the next
+/// Live start (the UI also persists it in Settings); a running
+/// session keeps its current microphone.
+#[tauri::command]
+fn set_live_mic_device(
+    state: tauri::State<'_, HostState>,
+    device_id: Option<String>,
+) -> LiveStateDto {
+    let device_id = device_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    logging::debug(
+        "live",
+        &format!(
+            "microphone for next Live start: {}",
+            if device_id.is_some() {
+                "custom"
+            } else {
+                "default"
+            }
+        ),
+    );
+    state
+        .live
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mic_device_id = device_id;
+    live_dto_now(&state.live)
+}
+
+/// After a consent/confirmation card is answered inside Live, leave
+/// the "waiting" phase: back to connecting (mic not open yet) or
+/// listening. The next brain event refines it from there.
+fn live_phase_after_card(app: &AppHandle, state: &HostState) {
+    let (phase, audio_started) = {
+        let guard = state.live.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.phase.clone(), guard.audio_started)
+    };
+    if phase == "waiting" {
+        set_live_phase(
+            app,
+            &state.live,
+            if audio_started {
+                "listening"
+            } else {
+                "connecting"
+            },
+            false,
+        );
+    }
+}
+
 /// Shared consent-answer handling. Approved fallbacks become this
 /// task's card consent (union with standing Settings fallbackConsent
 /// in the snapshot; brain restarts before the task if they changed);
 /// cancel approves nothing. Standing consent is managed in Settings,
 /// not persisted from a card tick.
 fn handle_consent_answer(
+    app: &AppHandle,
     state: &HostState,
     request_id: String,
     accepted: bool,
@@ -1456,6 +2617,7 @@ fn handle_consent_answer(
             "consent refused"
         },
     );
+    live_phase_after_card(app, state);
     state
         .send(GuiCommand::ConsentAnswer {
             request_id,
@@ -1473,6 +2635,7 @@ fn handle_consent_answer(
 /// `accepted` when both are sent.
 #[tauri::command]
 fn consent_answer(
+    app: AppHandle,
     state: tauri::State<'_, HostState>,
     request_id: String,
     accepted: Option<bool>,
@@ -1487,6 +2650,7 @@ fn consent_answer(
         None => accepted.unwrap_or(false),
     };
     handle_consent_answer(
+        &app,
         &state,
         request_id,
         accepted,
@@ -1498,6 +2662,7 @@ fn consent_answer(
 /// cards.ts invoke name, same handler shape as consent_answer.
 #[tauri::command]
 fn consent_decision(
+    app: AppHandle,
     state: tauri::State<'_, HostState>,
     request_id: String,
     decision: String,
@@ -1507,6 +2672,7 @@ fn consent_decision(
 ) -> Result<(), String> {
     let _ = always_allow_provider_ids;
     handle_consent_answer(
+        &app,
         &state,
         request_id,
         decision != "cancel",
@@ -1518,7 +2684,12 @@ fn consent_decision(
 /// Shared confirmation-answer handling. Drive-consent cards are
 /// answered through this path too and routed back as consent answers
 /// by request id.
-fn handle_confirmation_answer(state: &HostState, id: String, approved: bool) -> Result<(), String> {
+fn handle_confirmation_answer(
+    app: &AppHandle,
+    state: &HostState,
+    id: String,
+    approved: bool,
+) -> Result<(), String> {
     logging::info(
         "consent",
         if approved {
@@ -1527,6 +2698,7 @@ fn handle_confirmation_answer(state: &HostState, id: String, approved: bool) -> 
             "confirmation refused"
         },
     );
+    live_phase_after_card(app, state);
     let was_drive = state
         .drive_consent_ids
         .lock()
@@ -1549,6 +2721,7 @@ fn handle_confirmation_answer(state: &HostState, id: String, approved: bool) -> 
 /// reason}. Either id may carry the correlation id.
 #[tauri::command]
 fn confirmation_answer(
+    app: AppHandle,
     state: tauri::State<'_, HostState>,
     confirm_id: Option<String>,
     request_id: Option<String>,
@@ -1560,19 +2733,20 @@ fn confirmation_answer(
         .filter(|id| !id.trim().is_empty())
         .or_else(|| request_id.filter(|id| !id.trim().is_empty()))
         .ok_or("confirmation_answer needs confirmId or requestId")?;
-    handle_confirmation_answer(&state, id, approved)
+    handle_confirmation_answer(&app, &state, id, approved)
 }
 
 /// cards.ts invoke name, same handler.
 #[tauri::command]
 fn confirm_decision(
+    app: AppHandle,
     state: tauri::State<'_, HostState>,
     request_id: String,
     approved: bool,
     reason: Option<String>,
 ) -> Result<(), String> {
     let _ = reason;
-    handle_confirmation_answer(&state, request_id, approved)
+    handle_confirmation_answer(&app, &state, request_id, approved)
 }
 
 /// Re-read Settings + keys and push a snapshot (e.g. after a Settings
@@ -1957,19 +3131,78 @@ mod lane_n_tests {
 
     #[test]
     fn session_event_dto_shapes() {
-        let value = session_event_json(&SessionEvent::BuddyTarget {
-            label: "click".into(),
-            point: Some((10, 20)),
-        });
+        let value = session_event_json(
+            &SessionEvent::BuddyTarget {
+                label: "click".into(),
+                point: Some((10, 20)),
+            },
+            None,
+        );
         assert_eq!(value["kind"], "BuddyTarget");
         assert_eq!(value["point"][0], 10);
-        let value = session_event_json(&SessionEvent::Status {
-            state: SessionState::Running {
-                task_id: "t1".into(),
+        let value = session_event_json(
+            &SessionEvent::Status {
+                state: SessionState::Running {
+                    task_id: "t1".into(),
+                },
             },
-        });
+            None,
+        );
         assert_eq!(value["state"], "running");
         assert_eq!(value["taskId"], "t1");
+        let value = session_event_json(
+            &SessionEvent::Status {
+                state: SessionState::Live {
+                    session_id: "live-1".into(),
+                },
+            },
+            None,
+        );
+        assert_eq!(value["state"], "live");
+        assert_eq!(value["taskId"], "live-1");
+    }
+
+    #[test]
+    fn live_event_dto_shapes() {
+        let value = session_event_json(
+            &SessionEvent::LiveStatus {
+                session_id: "live-1".into(),
+                state: SessionLiveState::Listening,
+                provider: Some("gemini-live:gemini-live-1".into()),
+                fps: Some(1.0),
+                audio_rate: Some(24000),
+                error: None,
+            },
+            None,
+        );
+        assert_eq!(value["kind"], "LiveStatus");
+        assert_eq!(value["state"], "listening");
+        assert_eq!(value["audioRate"], 24000);
+        // Agent voice PCM never rides the JSON session channel.
+        let value = session_event_json(
+            &SessionEvent::LiveAudioOut {
+                session_id: "live-1".into(),
+                pcm: vec![0u8; 1920],
+                sample_rate: 24000,
+            },
+            None,
+        );
+        assert_eq!(value["bytes"], 1920);
+        assert!(value.get("pcm").is_none());
+        let dto = live_dto(&LiveHostState {
+            phase: "listening".into(),
+            ..LiveHostState::default()
+        });
+        assert!(dto.active);
+        let dto = live_dto(&LiveHostState::default());
+        assert!(!dto.active);
+        assert_eq!(dto.phase, "off");
+        assert_eq!(sanitize_live_source(None), "buddy-click");
+        assert_eq!(
+            sanitize_live_source(Some("settings-off".into())),
+            "settings-off"
+        );
+        assert_eq!(sanitize_live_source(Some("a b;rm".into())), "abrm");
     }
 }
 
@@ -2105,6 +3338,12 @@ pub fn run() {
             start_task,
             stop_task,
             set_mode,
+            // Live mode (0.1.3)
+            start_live_session,
+            stop_live_session,
+            get_live_state,
+            list_mic_devices,
+            set_live_mic_device,
             consent_decision,
             confirm_decision,
             consent_answer,

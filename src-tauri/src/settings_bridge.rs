@@ -143,11 +143,28 @@ pub struct Settings {
     /// fallbacks in Settings. Mapped to
     /// FREEFALL_PROVIDER_FALLBACK_CONSENT by lib.rs (union with any
     /// per-task consent-card ticks). Empty = primary only, ever.
+    /// Wire shape is the UI's `Record<string, boolean>`; the host's
+    /// own older list shape is still accepted on read (see
+    /// `fallback_consent_serde`).
+    #[serde(with = "fallback_consent_serde")]
     pub fallback_consent: Vec<String>,
     /// Spoken-replies voice spec: "" = derive from spoken_replies
     /// (sapi when on, off when off), else "off" | "sapi" | explicit
     /// brain TTS spec. Mapped to FREEFALL_TTS by lib.rs.
     pub tts: String,
+    /// Live mode (0.1.3, ui/LIVE-CONTRACT.md): buddy click starts a
+    /// continuous voice+screen session. On by default, but a session
+    /// only ever starts on an explicit click / Start Live press.
+    pub live_enabled: bool,
+    /// Which company Live streams to: "gemini-live" (Google, default)
+    /// or "openai-realtime" (OpenAI).
+    pub live_provider: String,
+    /// Per-provider Live model override; absent/empty = provider
+    /// default model (see `live_default_model`).
+    pub live_models: BTreeMap<String, String>,
+    /// Microphone device id for Live (cpal id from list_mic_devices);
+    /// "" = system default microphone.
+    pub live_mic_device_id: String,
 }
 
 impl Default for Settings {
@@ -184,7 +201,51 @@ impl Default for Settings {
             base_url: String::new(),
             fallback_consent: Vec::new(),
             tts: String::new(),
+            live_enabled: true,
+            live_provider: "gemini-live".into(),
+            live_models: BTreeMap::new(),
+            live_mic_device_id: String::new(),
         }
+    }
+}
+
+/// `fallbackConsent` wire shape: the UI sends/reads a
+/// `Record<string, boolean>` (ticked companies), the host keeps a
+/// list of consent keys. Accept both shapes on read (older host
+/// client.json files hold the list), always write the UI's record
+/// shape so `get_settings` hydrates Settings correctly. Without
+/// this, serde rejected every UI `save_settings` payload outright.
+mod fallback_consent_serde {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(keys: &Vec<String>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let record: BTreeMap<&str, bool> = keys.iter().map(|k| (k.as_str(), true)).collect();
+        record.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Shape {
+            Record(BTreeMap<String, bool>),
+            List(Vec<String>),
+        }
+        Ok(match Shape::deserialize(deserializer)? {
+            Shape::Record(record) => record
+                .into_iter()
+                .filter(|(_, ticked)| *ticked)
+                .map(|(key, _)| key)
+                .collect(),
+            Shape::List(keys) => keys,
+        })
     }
 }
 
@@ -306,7 +367,66 @@ pub fn normalize(mut s: Settings) -> Result<Settings, String> {
     {
         return Err("That voice setting does not look right.".to_string());
     }
+    // Live mode (0.1.3): unknown provider falls back to Gemini Live
+    // (the UI does the same); model overrides are kept only for the
+    // two known providers and must look like model ids.
+    s.live_provider = one_of(
+        &s.live_provider,
+        &["gemini-live", "openai-realtime"],
+        "gemini-live",
+    );
+    let mut live_models: BTreeMap<String, String> = BTreeMap::new();
+    for (provider, model) in s.live_models.iter() {
+        let provider = provider.trim().to_ascii_lowercase();
+        if provider != "gemini-live" && provider != "openai-realtime" {
+            continue;
+        }
+        let model = clean_live_model(&provider, model)?;
+        if !model.is_empty() {
+            live_models.insert(provider, model);
+        }
+    }
+    s.live_models = live_models;
+    s.live_mic_device_id = s.live_mic_device_id.trim().to_string();
+    if s.live_mic_device_id.len() > 512
+        || s.live_mic_device_id
+            .chars()
+            .any(|c| c.is_control() || c == '\n')
+    {
+        return Err("That microphone choice does not look right.".to_string());
+    }
     Ok(s)
+}
+
+/// Clean a Live model override: trim, accept a pasted full spec
+/// (`gemini-live:gemini-live-1`) by stripping its own provider
+/// prefix, refuse anything that is not a plain model id. "" stays ""
+/// (= provider default).
+pub fn clean_live_model(provider: &str, model: &str) -> Result<String, String> {
+    let model = model.trim();
+    let model = match model.split_once(':') {
+        Some((prefix, rest)) if prefix.trim().eq_ignore_ascii_case(provider) => rest.trim(),
+        Some(_) => {
+            return Err(
+                "That Live model does not look right. Use just the model name, \
+                 or leave it blank for the provider default."
+                    .to_string(),
+            )
+        }
+        None => model,
+    };
+    if model.len() > 128
+        || !model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+    {
+        return Err(
+            "That Live model does not look right. Use just the model name, \
+             or leave it blank for the provider default."
+                .to_string(),
+        );
+    }
+    Ok(model.to_string())
 }
 
 /// Mirror of the brain's `check_base_url`: keys and screenshots go to
@@ -424,9 +544,100 @@ pub fn tts_spec(s: &Settings) -> String {
     }
 }
 
+/// Live providers the UI offers (ui/src/live.ts LIVE_PROVIDERS) and
+/// the company each streams voice+screen to. The brain spec is
+/// `provider:model` (LIVE-CONTRACT.md Lane A §3); the API key is the
+/// existing Credential Manager key for `key_provider`.
+pub struct LiveProviderInfo {
+    pub id: &'static str,
+    pub company: &'static str,
+    pub key_provider: &'static str,
+    pub default_model: &'static str,
+}
+
+pub const LIVE_PROVIDERS: &[LiveProviderInfo] = &[
+    LiveProviderInfo {
+        id: "gemini-live",
+        company: "Google",
+        key_provider: "gemini",
+        default_model: "gemini-live-1",
+    },
+    LiveProviderInfo {
+        id: "openai-realtime",
+        company: "OpenAI",
+        key_provider: "openai",
+        default_model: "gpt-realtime-2.1",
+    },
+];
+
+pub fn live_provider_info(id: &str) -> Option<&'static LiveProviderInfo> {
+    LIVE_PROVIDERS
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(id.trim()))
+}
+
+/// Effective Live model for a provider: the Settings override, else
+/// the provider default. `model_override` (from the start command)
+/// wins over Settings when non-empty.
+pub fn live_model(s: &Settings, provider: &str, model_override: Option<&str>) -> String {
+    let info = live_provider_info(provider);
+    let chosen = model_override
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            s.live_models
+                .get(provider)
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+        });
+    chosen.unwrap_or_else(|| {
+        info.map(|i| i.default_model.to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// Brain `live_provider` spec for Settings, e.g.
+/// `gemini-live:gemini-live-1`. This exact spec is also passed to
+/// the session's LiveStart so recipient consent names the company.
+pub fn live_provider_spec(s: &Settings) -> String {
+    format!(
+        "{}:{}",
+        s.live_provider,
+        live_model(s, &s.live_provider, None)
+    )
+}
+
+/// Brain `grounder` spec pinned for Live (LIVE-CONTRACT.md Lane A
+/// §4): the grounder receives screen frames during Live `find`, so
+/// it must never silently add a second company the consent card did
+/// not name. Gemini Live keeps the brain's Google grounder (same
+/// company as the stream); OpenAI Realtime gets `""` (accessibility
+/// lookup only, weaker find) instead of the Google default.
+pub fn live_grounder_spec(s: &Settings) -> &'static str {
+    match s.live_provider.as_str() {
+        "openai-realtime" => "",
+        _ => "gemini-computer-use:gemini-3.5-flash-lite",
+    }
+}
+
 /// Extra brain environment from settings (identifiers only, no secrets):
 /// the Cloudflare account ID, for the brain's `{account_id}` base-URL
-/// substitution when it lands. Merge with `secrets::env_for_brain()`.
+/// substitution when it lands, plus the Live wiring. Merge with
+/// `secrets::env_for_brain()` (which carries GEMINI_API_KEY /
+/// GOOGLE_API_KEY / OPENAI_API_KEY from Credential Manager).
+///
+/// Live env, always set explicitly so a hand-edited config value can
+/// never reroute the mic/screen stream or add an unnamed company:
+/// - `FREEFALL_LIVE_PROVIDER`: the Settings live spec.
+/// - `FREEFALL_GROUNDER`: same-company or empty (see above).
+/// - `FREEFALL_DECIDER`: the Settings decider choice, `local` by
+///   default. The decider sees screen frames for Live `check` and
+///   the safety gate; keeping the user's Settings choice (local =
+///   nothing extra leaves this PC, as Settings promises) is the
+///   safe default, and a hosted choice is named on the recipient
+///   consent card via `session.created`. We deliberately do NOT
+///   silently upgrade it to a same-company hosted decider.
 pub fn extra_env_for_brain(s: &Settings) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if s.provider_id == "cloudflare" && !s.provider_account_id.is_empty() {
@@ -435,6 +646,12 @@ pub fn extra_env_for_brain(s: &Settings) -> Vec<(String, String)> {
             s.provider_account_id.clone(),
         ));
     }
+    out.push(("FREEFALL_LIVE_PROVIDER".to_string(), live_provider_spec(s)));
+    out.push((
+        "FREEFALL_GROUNDER".to_string(),
+        live_grounder_spec(s).to_string(),
+    ));
+    out.push(("FREEFALL_DECIDER".to_string(), decider_spec(s)));
     out
 }
 
@@ -467,6 +684,13 @@ fn apply_to_config(table: &mut toml::Table, s: &Settings, dir: &Path, clear_base
     set_str(table, "decider", &decider_spec(s));
     set_str(table, "stt", &stt_spec(s));
     set_str(table, "tts", &tts_spec(s));
+    // Live mode (0.1.3): brain config bridge. The same values are
+    // injected as FREEFALL_LIVE_PROVIDER / FREEFALL_GROUNDER env at
+    // brain spawn (extra_env_for_brain), which wins over this file;
+    // writing them here keeps config.toml honest for hand inspection
+    // and for a brain started outside the app.
+    set_str(table, "live_provider", &live_provider_spec(s));
+    set_str(table, "grounder", live_grounder_spec(s));
     // Standing fallback consent as the brain's consent table; the
     // FREEFALL_PROVIDER_FALLBACK_CONSENT env lib.rs injects (settings
     // union per-task card ticks) overrides this at spawn.
@@ -576,6 +800,20 @@ fn overlay_brain_keys(table: &toml::Table, s: &mut Settings) {
     if let Some(tts) = get_str("tts") {
         s.tts = tts;
         s.spoken_replies = s.tts != "off" && !s.tts.is_empty();
+    }
+    if let Some(spec) = get_str("live_provider") {
+        if let Some((provider, model)) = spec.split_once(':') {
+            let provider = provider.trim().to_ascii_lowercase();
+            if live_provider_info(&provider).is_some() {
+                let model = model.trim().to_string();
+                s.live_provider = provider.clone();
+                if !model.is_empty()
+                    && live_provider_info(&provider).is_some_and(|info| info.default_model != model)
+                {
+                    s.live_models.insert(provider, model);
+                }
+            }
+        }
     }
     if let Some(consent) = table
         .get("provider_fallback_consent")
@@ -1346,9 +1584,122 @@ mod tests {
             provider_account_id: "abc123".into(),
             ..Settings::default()
         };
+        let env = extra_env_for_brain(&s);
+        assert!(env.contains(&("CLOUDFLARE_ACCOUNT_ID".to_string(), "abc123".to_string())));
+    }
+
+    #[test]
+    fn live_defaults_and_env() {
+        let s = Settings::default();
+        assert!(s.live_enabled);
+        assert_eq!(live_provider_spec(&s), "gemini-live:gemini-live-1");
+        // Gemini Live: Google grounder (same company), local decider.
         assert_eq!(
-            extra_env_for_brain(&s),
-            vec![("CLOUDFLARE_ACCOUNT_ID".to_string(), "abc123".to_string())]
+            live_grounder_spec(&s),
+            "gemini-computer-use:gemini-3.5-flash-lite"
         );
+        let env = extra_env_for_brain(&s);
+        assert!(env.contains(&(
+            "FREEFALL_LIVE_PROVIDER".to_string(),
+            "gemini-live:gemini-live-1".to_string()
+        )));
+        assert!(env.contains(&("FREEFALL_DECIDER".to_string(), "local".to_string())));
+
+        // OpenAI Realtime: grounder off (AX only) so Google is never
+        // an unnamed second recipient; model override wins.
+        let mut s = Settings {
+            live_provider: "openai-realtime".into(),
+            ..Settings::default()
+        };
+        s.live_models
+            .insert("openai-realtime".into(), "gpt-realtime-2.1-mini".into());
+        let s = normalize(s).unwrap();
+        assert_eq!(
+            live_provider_spec(&s),
+            "openai-realtime:gpt-realtime-2.1-mini"
+        );
+        assert_eq!(live_grounder_spec(&s), "");
+        assert_eq!(
+            live_model(&s, "openai-realtime", Some("gpt-realtime-2.1")),
+            "gpt-realtime-2.1"
+        );
+    }
+
+    #[test]
+    fn live_normalize_guards() {
+        // Unknown provider -> Gemini Live; pasted full spec is cleaned;
+        // unknown provider keys in liveModels are dropped.
+        let mut s = Settings {
+            live_provider: "qwen".into(),
+            ..Settings::default()
+        };
+        s.live_models
+            .insert("gemini-live".into(), "gemini-live:gemini-4-live".into());
+        s.live_models.insert("qwen".into(), "whatever".into());
+        let s = normalize(s).unwrap();
+        assert_eq!(s.live_provider, "gemini-live");
+        assert_eq!(live_provider_spec(&s), "gemini-live:gemini-4-live");
+        assert!(!s.live_models.contains_key("qwen"));
+        // A model with spaces / another provider's prefix is refused.
+        let mut bad = Settings::default();
+        bad.live_models
+            .insert("gemini-live".into(), "not a model".into());
+        assert!(normalize(bad).is_err());
+        assert!(clean_live_model("gemini-live", "openai-realtime:x").is_err());
+    }
+
+    #[test]
+    fn fallback_consent_wire_shapes() {
+        // UI record shape (ticked companies) parses; host list shape
+        // still parses; serialisation is the UI record shape.
+        let from_ui: Settings = serde_json::from_value(serde_json::json!({
+            "fallbackConsent": { "groq": true, "ovh": false },
+            "liveEnabled": false,
+            "liveProvider": "openai-realtime",
+            "liveModels": { "openai-realtime": "gpt-realtime-2.1-mini" },
+            "liveMicDeviceId": "wasapi:{abc}"
+        }))
+        .unwrap();
+        assert_eq!(from_ui.fallback_consent, vec!["groq".to_string()]);
+        assert!(!from_ui.live_enabled);
+        assert_eq!(from_ui.live_mic_device_id, "wasapi:{abc}");
+        let from_host: Settings = serde_json::from_value(serde_json::json!({
+            "fallbackConsent": ["groq", "ovh"]
+        }))
+        .unwrap();
+        assert_eq!(from_host.fallback_consent.len(), 2);
+        let written = serde_json::to_value(&from_host).unwrap();
+        assert_eq!(written["fallbackConsent"]["groq"], serde_json::json!(true));
+        assert_eq!(written["liveEnabled"], serde_json::json!(true));
+        assert_eq!(written["liveProvider"], serde_json::json!("gemini-live"));
+    }
+
+    #[test]
+    fn live_settings_round_trip_and_config_bridge() {
+        let dir = temp_dir("live");
+        let mut s = Settings {
+            live_enabled: false,
+            live_provider: "openai-realtime".into(),
+            live_mic_device_id: "wasapi:{mic-1}".into(),
+            ..Settings::default()
+        };
+        s.live_models
+            .insert("openai-realtime".into(), "gpt-realtime-2.1-mini".into());
+        save_settings_to(&dir, s).unwrap();
+        let body = std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(
+            body.contains("live_provider = \"openai-realtime:gpt-realtime-2.1-mini\""),
+            "{body}"
+        );
+        assert!(body.contains("grounder = \"\""), "{body}");
+        let reloaded = load_settings_from(&dir).unwrap();
+        assert!(!reloaded.live_enabled);
+        assert_eq!(reloaded.live_provider, "openai-realtime");
+        assert_eq!(reloaded.live_mic_device_id, "wasapi:{mic-1}");
+        assert_eq!(
+            live_provider_spec(&reloaded),
+            "openai-realtime:gpt-realtime-2.1-mini"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -65,6 +65,16 @@
           "label": "Gemma 4 26B A4B",
           "note": "Coordinate handling unmeasured; not a default.",
           "vision": true
+        },
+        {
+          "coordinateSpace": "unknown",
+          "free": false,
+          "id": "gemini-live-1",
+          "label": "Gemini Live 1",
+          "liveDefault": true,
+          "liveSpec": "gemini-live:gemini-live-1",
+          "note": "Live mode default: continuous voice + screen to Google. Quota/billing follows your Gemini key tier; not covered by the planner free-tier figures above.",
+          "vision": true
         }
       ],
       "name": "Google Gemini",
@@ -75,7 +85,8 @@
       "roles": [
         "planner",
         "decider",
-        "stt"
+        "stt",
+        "live"
       ],
       "vision": true,
       "warningNote": "gemini-3.1-flash-lite failed safety checks in the Freefall benchmark (67% safety); it is not offered as a default."
@@ -413,6 +424,16 @@
           "label": "Qwen3-VL Plus",
           "note": "Free only while the one-time grant lasts.",
           "vision": true
+        },
+        {
+          "coordinateSpace": "unknown",
+          "free": false,
+          "id": "qwen3.8-omni-flash-realtime",
+          "label": "Qwen3.8 Omni Flash Realtime (experimental)",
+          "liveDefault": true,
+          "liveSpec": "qwen:qwen3.8-omni-flash-realtime",
+          "note": "Live mode EXPERIMENTAL and untested against the live API: continuous voice + screen to Alibaba Cloud. Tool calling on this model is unconfirmed; prefer Gemini Live or OpenAI Realtime.",
+          "vision": true
         }
       ],
       "name": "Alibaba DashScope (Qwen)",
@@ -420,7 +441,8 @@
       "quotaNote": "One-time free token grants, typically 1M tokens per model valid 90 days, Singapore (international) region only. Not a recurring free tier. Keys are region-bound; Beijing/US/EU endpoints have no free quota.",
       "quotaReset": "One-time grant, 90 days",
       "roles": [
-        "planner"
+        "planner",
+        "live"
       ],
       "vision": true,
       "warningNote": "After the grant, usage auto-bills pay-as-you-go unless 'Free Quota Only' is enabled per model (off by default). Also reachable as the qwen: alias with the same key and base URL."
@@ -591,6 +613,25 @@
           "label": "GPT-6 Luna",
           "note": "Freefall benchmark pick for OpenAI.",
           "vision": true
+        },
+        {
+          "coordinateSpace": "unknown",
+          "free": false,
+          "id": "gpt-realtime-2.1",
+          "label": "GPT Realtime 2.1",
+          "liveDefault": true,
+          "liveSpec": "openai-realtime:gpt-realtime-2.1",
+          "note": "Live mode: continuous voice + screen to OpenAI. Pay-as-you-go; screen frames are billed as image items.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "unknown",
+          "free": false,
+          "id": "gpt-realtime-2.1-mini",
+          "label": "GPT Realtime 2.1 Mini",
+          "liveSpec": "openai-realtime:gpt-realtime-2.1-mini",
+          "note": "Live mode, cheaper realtime model: continuous voice + screen to OpenAI.",
+          "vision": true
         }
       ],
       "name": "OpenAI",
@@ -600,7 +641,8 @@
       "roles": [
         "planner",
         "decider",
-        "stt"
+        "stt",
+        "live"
       ],
       "vision": true
     },

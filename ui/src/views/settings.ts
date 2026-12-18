@@ -9,6 +9,12 @@
 import { APP_VERSION, inTauri, invokeRaw, showWindow } from '../bridge';
 import { Buddy } from '../buddy';
 import { icon, type IconName } from '../icons';
+import {
+  LIVE_PHASE_LABEL, LIVE_PROVIDERS, getLiveState, installLiveListener,
+  isLiveActivePhase, listMicDevices, livePrivacyLines, liveProvider,
+  setLiveMicDevice, startLiveSession, stopLiveSession,
+  type LivePhase, type LiveProviderId,
+} from '../live';
 import { PROVIDERS, type Provider } from '../providers';
 import { applyTheme, loadSettings, saveSettings, type Settings, type Theme } from '../store';
 import {
@@ -24,7 +30,7 @@ const TABS: { id: TabId; label: string; icon: IconName }[] = [
   { id: 'general', label: 'General', icon: 'settings' },
   { id: 'buddy', label: 'Buddy', icon: 'smile' },
   { id: 'model', label: 'Model', icon: 'cpu' },
-  { id: 'voice', label: 'Voice', icon: 'waveform' },
+  { id: 'voice', label: 'Voice / Live', icon: 'waveform' },
   { id: 'modes', label: 'Modes & Safety', icon: 'shield' },
   { id: 'privacy', label: 'Privacy', icon: 'lock' },
   { id: 'shortcut', label: 'Shortcuts', icon: 'keyboard' },
@@ -43,7 +49,8 @@ export function renderSettings(root: HTMLElement, initialTab?: string): void {
   const save = (): void => saveSettings(settings);
   // Default open tab stays Model (the one thing every user must set up);
   // General is first in the list and holds Appearance.
-  let tab: TabId = TABS.some((t) => t.id === initialTab) ? (initialTab as TabId) : 'model';
+  let tab: TabId = initialTab === 'live' ? 'voice'
+    : TABS.some((t) => t.id === initialTab) ? (initialTab as TabId) : 'model';
 
   root.innerHTML = '';
   const view = h(`<div class="settings-view"></div>`);
@@ -540,12 +547,295 @@ export function renderSettings(root: HTMLElement, initialTab?: string): void {
       controlWrap(deciderSel, true)));
   }
 
-  // ---------- Voice ----------
+  // ---------- Live mode (0.1.3) ----------
+  // Contract: ui/LIVE-CONTRACT.md (client in live.ts). Settings persist
+  // locally + save_settings like everything else; start/stop/mic go
+  // through start_live_session / stop_live_session / list_mic_devices /
+  // set_live_mic_device, and live phase arrives on 'parwaz://live'.
+  function liveSection(inner: HTMLElement): void {
+    const provider = liveProvider(settings.liveProvider);
+    const card = group(inner, 'Live mode');
+    let disposed = false;
+    let phase: LivePhase = 'off';
+    let busy = false;
+
+    const statusPill = h(`<span class="pill"><span class="dot"></span><span class="pill-text">Live off</span></span>`);
+    const statusNote = h(`<span class="live-status-note" role="status"></span>`);
+    const startStopBtn = h(`<button class="btn btn-secondary btn-sm" type="button">Start Live</button>`) as HTMLButtonElement;
+
+    const paintStatus = (note?: string, isError = false): void => {
+      const active = isLiveActivePhase(phase);
+      statusPill.className = active ? 'pill pill-live' : 'pill';
+      statusPill.innerHTML = `<span class="dot ${active ? 'dot-pulse' : phase === 'error' ? 'dot-danger' : ''}"></span>`
+        + `<span class="pill-text">${esc(active || phase === 'error' || phase === 'stopped' ? LIVE_PHASE_LABEL[phase] : 'Live off')}</span>`;
+      startStopBtn.textContent = active ? 'Stop Live' : 'Start Live';
+      startStopBtn.disabled = busy || (!active && !settings.liveEnabled);
+      if (note !== undefined) {
+        statusNote.textContent = note;
+        statusNote.classList.toggle('is-error', isError);
+      }
+    };
+
+    const statusRow = h(`<div class="live-status-row"></div>`);
+    statusRow.append(statusPill, startStopBtn, statusNote);
+
+    card.append(settingRow('Live mode',
+      'Click your buddy to start a live conversation: Parwaz listens, talks back and acts on your screen until you click again or press Esc twice. Off means a click records one voice command at a time instead.',
+      toggle(settings.liveEnabled, (v) => {
+        settings.liveEnabled = v;
+        save();
+        if (!v && isLiveActivePhase(phase)) {
+          void stopLiveSession('settings-off');
+          phase = 'stopped';
+          paintStatus('Live turned off — the session was stopped.');
+        } else {
+          paintStatus(v
+            ? 'Live is ready. Click your buddy, or press Start Live.'
+            : 'Live is off. Buddy clicks record one voice command at a time.');
+        }
+        renderTab();
+      }, 'Live mode')));
+    card.append(settingRow('Live right now',
+      'The buddy on your desktop shows the same state: a LIVE badge plus Listening, Thinking, Acting or Speaking.',
+      statusRow));
+
+    startStopBtn.addEventListener('click', () => {
+      if (busy) return;
+      busy = true;
+      if (isLiveActivePhase(phase)) {
+        phase = 'stopped';
+        paintStatus('Stopping Live…');
+        void stopLiveSession('settings').then((r) => {
+          busy = false;
+          if (disposed) return;
+          if (r.ok || r.missing) {
+            phase = 'off';
+            paintStatus(r.missing && inTauri()
+              ? 'Live is not available in this build yet.'
+              : 'Live off — nothing is streaming.');
+          } else {
+            phase = 'error';
+            paintStatus(`Could not confirm Live stopped: ${r.error ?? 'unknown error'} Press Esc twice.`, true);
+          }
+        });
+      } else {
+        phase = 'connecting';
+        paintStatus(`Connecting to ${provider.label}…`);
+        void startLiveSession(settings, 'settings').then((r) => {
+          busy = false;
+          if (disposed) return;
+          if (r.ok) {
+            phase = r.state?.phase && r.state.phase !== 'off' ? r.state.phase : 'listening';
+            paintStatus(`Live is on with ${provider.label}. Just talk — click your buddy or press Esc twice to stop.`);
+          } else if (r.missing) {
+            phase = 'off';
+            paintStatus(inTauri()
+              ? 'Live is not available in this build yet. Typing and one-shot voice still work.'
+              : 'Browser preview — Live runs in the installed app. Click the buddy in the companion preview to see the indicators.');
+          } else {
+            phase = 'error';
+            paintStatus(`Live could not start: ${r.error ?? 'unknown error'}`, true);
+          }
+        });
+      }
+    });
+
+    // Provider choice: Gemini Live (default) or OpenAI Realtime.
+    const providerSeg = segmented<LiveProviderId>(
+      LIVE_PROVIDERS.map((p) => ({ id: p.id, label: p.label })),
+      provider.id,
+      (v) => {
+        if (settings.liveProvider === v) return;
+        settings.liveProvider = v;
+        save();
+        renderTab(); // privacy company, model field and key note follow
+      },
+      'Live provider',
+    );
+    providerSeg.classList.add('live-provider-segmented');
+    const keyPill = h(`<span class="pill"><span class="dot"></span><span class="pill-text">Checking key…</span></span>`);
+    const providerControls = h(`<div style="display:flex;flex-direction:column;gap:var(--sp-2);align-items:flex-start"></div>`);
+    providerControls.append(providerSeg, keyPill);
+    card.append(stackRow('Who Live talks to',
+      `${provider.note} While Live is on, your voice and screen stream to ${provider.company}.`
+        + (isLiveActivePhase(phase) ? ' Changes apply the next time Live starts.' : ''),
+      controlWrap(providerControls, true)));
+    const paintKey = (has: boolean | null): void => {
+      if (disposed) return;
+      keyPill.innerHTML = has === null
+        ? `<span class="dot dot-hold"></span><span class="pill-text">Add your ${esc(provider.keyProviderLabel)} key in the Model tab</span>`
+        : has
+          ? `<span class="dot dot-ok"></span><span class="pill-text">${esc(provider.keyProviderLabel)} key saved on this PC</span>`
+          : `<span class="dot dot-hold"></span><span class="pill-text">No ${esc(provider.keyProviderLabel)} key saved yet — add it in the Model tab</span>`;
+    };
+    if (hostKeys.has(provider.keyProviderId)) {
+      paintKey(hostKeys.get(provider.keyProviderId) === true);
+    } else if (inTauri()) {
+      void invokeRaw<boolean>('has_api_key', { provider: provider.keyProviderId }).then((r) => {
+        if (r.ok) {
+          hostKeys.set(provider.keyProviderId, r.value === true);
+          paintKey(r.value === true);
+        } else paintKey(null);
+      });
+    } else {
+      paintKey(null);
+    }
+
+    // Model field: blank = provider default (host picks).
+    const modelInput = h(
+      `<input class="field" type="text" aria-label="Live model" autocomplete="off" spellcheck="false" `
+      + `placeholder="Provider default (recommended)" value="${esc(settings.liveModels[provider.id] ?? '')}" />`,
+    ) as HTMLInputElement;
+    modelInput.addEventListener('change', () => {
+      const v = modelInput.value.trim();
+      if (v) settings.liveModels[provider.id] = v;
+      else delete settings.liveModels[provider.id];
+      save();
+      paintStatus(isLiveActivePhase(phase)
+        ? 'Model saved — it applies the next time Live starts.'
+        : 'Model saved.');
+    });
+    card.append(stackRow('Live model',
+      `Leave blank and Parwaz uses the ${provider.label} default model. Only change this if you know the exact model name.`,
+      controlWrap(modelInput, true)));
+
+    // Microphone picker: host list via list_mic_devices; until the host
+    // answers, only the system default is offered and the note says so.
+    const micSelect = h(
+      `<select class="field" aria-label="Live microphone"><option value="">System default microphone</option></select>`,
+    ) as HTMLSelectElement;
+    if (settings.liveMicDeviceId) {
+      const saved = document.createElement('option');
+      saved.value = settings.liveMicDeviceId;
+      saved.textContent = 'Saved microphone';
+      saved.selected = true;
+      micSelect.append(saved);
+    }
+    const micRefresh = h(`<button class="btn btn-secondary btn-sm" type="button">${icon('refresh', 14)}Refresh</button>`) as HTMLButtonElement;
+    const micNote = h(`<div class="setup-help" role="status">Loading microphones…</div>`);
+    const micRow = h(`<div class="live-mic-row"></div>`);
+    micRow.append(micSelect, micRefresh);
+    const micWrap = h(`<div style="display:flex;flex-direction:column;gap:6px"></div>`);
+    micWrap.append(micRow, micNote);
+    card.append(stackRow('Microphone for Live',
+      'Which microphone Live listens to. The system default is right for most PCs.',
+      controlWrap(micWrap, true)));
+
+    const loadMics = (): void => {
+      micRefresh.disabled = true;
+      micNote.textContent = 'Loading microphones…';
+      void listMicDevices().then((r) => {
+        if (disposed) return;
+        micRefresh.disabled = false;
+        if (!r.ok) {
+          micNote.textContent = r.missing
+            ? 'The microphone list is not available in this build yet — Live will use the system default microphone.'
+            : `Microphones could not be listed: ${r.error ?? 'unknown error'} Live will use the system default.`;
+          return;
+        }
+        const current = settings.liveMicDeviceId;
+        micSelect.innerHTML = '';
+        const def = document.createElement('option');
+        def.value = '';
+        def.textContent = 'System default microphone';
+        micSelect.append(def);
+        for (const d of r.devices) {
+          const o = document.createElement('option');
+          o.value = d.id;
+          o.textContent = d.isDefault ? `${d.label} (system default)` : d.label;
+          micSelect.append(o);
+        }
+        micSelect.value = [...micSelect.options].some((o) => o.value === current) ? current : '';
+        if (micSelect.value !== current) {
+          settings.liveMicDeviceId = '';
+          save();
+        }
+        micNote.textContent = r.devices.length === 0
+          ? 'No microphones were found. Live will try the system default.'
+          : 'Saved on this PC and used the next time Live starts.';
+      });
+    };
+    micRefresh.addEventListener('click', loadMics);
+    micSelect.addEventListener('change', () => {
+      settings.liveMicDeviceId = micSelect.value;
+      save();
+      micNote.textContent = 'Saving microphone choice…';
+      void setLiveMicDevice(micSelect.value || null).then((r) => {
+        if (disposed) return;
+        micNote.textContent = r.ok
+          ? 'Microphone saved. It applies the next time Live starts.'
+          : 'Microphone choice saved on this PC. It applies when Live next starts.';
+      });
+    });
+    loadMics();
+
+    // Plain-English privacy, worded identically to onboarding (live.ts).
+    const privacy = h(`<div class="live-privacy"></div>`);
+    privacy.append(h(`<div class="live-privacy-title">What Live shares — in plain English</div>`));
+    const privacyIcons = ['monitor', 'lock', 'stop'] as const;
+    livePrivacyLines(provider.company).forEach((line, i) => {
+      privacy.append(h(
+        `<div class="setup-fact">${icon(privacyIcons[i] ?? 'shield', 15)}<span><strong>${esc(line.title)}</strong> ${esc(line.text)}</span></div>`,
+      ));
+    });
+    privacy.append(h(
+      `<div class="live-keys"><span>Click buddy: start / stop Live</span><span aria-hidden="true">·</span>`
+      + `<span>Right-click buddy or</span><span><span class="keycap">Ctrl</span> + <span class="keycap">Space</span></span><span>type instead</span>`
+      + `<span aria-hidden="true">·</span><span><span class="keycap">Esc</span> <span class="keycap">Esc</span></span><span>stop everything</span></div>`,
+    ));
+    card.append(privacy);
+
+    // Current phase + live updates while this tab is open.
+    paintStatus(settings.liveEnabled
+      ? 'Live is ready. Click your buddy, or press Start Live.'
+      : 'Live is off. Buddy clicks record one voice command at a time.');
+    void getLiveState().then((r) => {
+      if (disposed || !r.ok || !r.state) return;
+      phase = r.state.phase;
+      paintStatus(isLiveActivePhase(phase)
+        ? `Live is on${r.state.provider ? ` with ${liveProvider(r.state.provider).label}` : ''}. Just talk — click your buddy or press Esc twice to stop.`
+        : undefined);
+    });
+    const uninstall = installLiveListener((e) => {
+      if (disposed) return;
+      if (e.kind === 'state') {
+        phase = e.phase;
+        paintStatus(isLiveActivePhase(phase) ? undefined : 'Live off — nothing is streaming.');
+      } else if (e.kind === 'stopped') {
+        phase = 'off';
+        paintStatus('Live off — nothing is streaming.');
+      } else if (e.kind === 'error') {
+        phase = 'error';
+        paintStatus(e.message, true);
+      } else if (e.kind === 'action') {
+        phase = 'acting';
+        paintStatus(e.label);
+      } else if (e.kind === 'transcript' && e.role === 'assistant') {
+        phase = 'speaking';
+        paintStatus();
+      } else if (e.kind === 'transcript' && e.final) {
+        phase = 'thinking';
+        paintStatus();
+      }
+    });
+    tabDispose = () => {
+      disposed = true;
+      uninstall();
+    };
+  }
+
+  // ---------- Voice / Live ----------
   function tabVoice(inner: HTMLElement): void {
-    head(inner, 'Voice', 'Talk to Parwaz instead of typing. Click your buddy and speak; typing always works too.');
+    head(inner, 'Voice / Live',
+      'Click your buddy and talk. Live keeps listening, talking back and acting until you stop it; typing always works too.');
+
+    liveSection(inner);
 
     const card = group(inner, 'How you talk');
-    card.append(settingRow('Click your buddy and speak', 'A second click (or a short silence) sends it. Right-click the buddy or press Ctrl+Space to type instead.',
+    card.append(settingRow('Click your buddy and speak',
+      settings.liveEnabled
+        ? 'That starts Live. Click again (or press Esc twice) to stop. Right-click the buddy or press Ctrl+Space to type instead.'
+        : 'Live is off, so a click records one command; a second click (or a short silence) sends it. Right-click the buddy or press Ctrl+Space to type instead.',
       h(`<span><span class="keycap">${esc(settings.shortcutTalk.split('+')[0] ?? 'Ctrl')}</span> + <span class="keycap">${esc(settings.shortcutTalk.split('+').slice(1).join('+') || 'Space')}</span></span>`)));
     const micNote = h(`<span class="note" role="status"></span>`);
     const micTest = h(`<button class="btn btn-secondary btn-sm" type="button">${icon('mic', 14)}Test microphone</button>`) as HTMLButtonElement;
@@ -571,7 +861,7 @@ export function renderSettings(root: HTMLElement, initialTab?: string): void {
     micControls.append(micNote, micTest);
     card.append(settingRow('Microphone test', 'Check that Parwaz can hear you. The test recording stays on this PC.', micControls));
 
-    const sttCard = group(inner, 'Turning speech into text');
+    const sttCard = group(inner, 'Turning speech into text (when Live is off)');
     const sttSel = h(`
       <select class="field" aria-label="Speech to text">
         <option value="gemini">Google Gemini — uses your Gemini key (recommended)</option>
@@ -584,7 +874,7 @@ export function renderSettings(root: HTMLElement, initialTab?: string): void {
       ? settings.stt : 'gemini';
     if (settings.stt !== sttSel.value) { settings.stt = sttSel.value; save(); }
     sttSel.addEventListener('change', () => { settings.stt = sttSel.value; save(); });
-    sttCard.append(stackRow('Who listens?', 'With a cloud choice your voice recording is sent to that company to turn into text. On this PC keeps your voice on your computer.',
+    sttCard.append(stackRow('Who listens?', 'For one-shot voice commands. With a cloud choice your voice recording is sent to that company to turn into text. On this PC keeps your voice on your computer. Live mode uses the Live provider above instead.',
       controlWrap(sttSel, true)));
     const langSel = h(`
       <select class="field" aria-label="Language you speak">
@@ -600,7 +890,7 @@ export function renderSettings(root: HTMLElement, initialTab?: string): void {
     sttCard.append(stackRow('Language you speak', 'Parwaz still shows its replies in English.',
       controlWrap(langSel, true)));
 
-    const ttsCard = group(inner, 'Spoken replies');
+    const ttsCard = group(inner, 'Spoken replies (when Live is off)');
     const ttsSel = h(`
       <select class="field" aria-label="Spoken replies">
         <option value="off">Off — replies in the speech bubble only</option>

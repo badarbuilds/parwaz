@@ -55,8 +55,8 @@ pub const LOG_FILE_NAME: &str = "parwaz.log";
 /// so UI sub-sources like "ui-settings" keep working.
 #[allow(dead_code)] // documented tag set for other lanes / UI filters
 pub const KNOWN_SOURCES: &[&str] = &[
-    "app", "session", "brain", "provider", "voice", "updater", "buddy", "window", "fastpath",
-    "consent", "ui", "panic",
+    "app", "session", "brain", "provider", "voice", "live", "updater", "buddy", "window",
+    "fastpath", "consent", "ui", "panic",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

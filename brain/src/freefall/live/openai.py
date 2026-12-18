@@ -52,7 +52,13 @@ class OpenAIRealtimeBackend:
     prefers_crops = True
     keep_images = 2
     vendor = "openai"
+    key_env = "OPENAI_API_KEY"  # named in the missing-key error (Parwaz)
     function_call_event = "response.output_item.done"
+    # Parwaz: how long connect() waits for session.created/updated (or an
+    # error) before reporting Live on. A server that never sends either
+    # still connects after this; an error inside the window fails startup
+    # with the provider's reason instead of a live.state on=True first.
+    handshake_timeout_s = 5.0
 
     def __init__(
         self,
@@ -65,7 +71,7 @@ class OpenAIRealtimeBackend:
         transcribe: str | None = "gpt-4o-mini-transcribe",
     ):
         if not api_key:
-            raise ProviderError(f"no {self.vendor} API key")
+            raise ProviderError(f"no {self.vendor} API key (set {self.key_env})")
         self.model = model
         self.name = f"{self.vendor}-realtime:{model}"
         self._key = api_key
@@ -82,6 +88,8 @@ class OpenAIRealtimeBackend:
         self.frames_sent = 0
         self.reconnects = 0
         self._last_audio = 0
+        self._pending: list[dict] = []  # events read during the connect handshake
+        self._call_item: dict = {}  # last function_call item seen (name/call_id for arguments.done)
 
     def url(self) -> str:
         return self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
@@ -121,10 +129,41 @@ class OpenAIRealtimeBackend:
             proxy=ws_proxy(url),
         )
         self._ws = await self._cm.__aenter__()
-        await self._send(self.session_update(system, tools))
+        try:
+            await self._send(self.session_update(system, tools))
+            await self._await_session()
+        except BaseException:
+            await self.close()
+            raise
         self._images.clear()
         self._crops_since_full = 0
         self.prefers_crops = False  # no full screen in the new conversation yet
+
+    async def _await_session(self) -> None:
+        """Parwaz: read until session.created/session.updated so a bad
+        model/key/session shape fails live.start with the provider's
+        error, instead of live.state on=True followed by silence. Other
+        events are kept for events(). A server that sends neither within
+        the window is given the benefit of the doubt (Qwen is untested)."""
+        try:
+            async with asyncio.timeout(self.handshake_timeout_s):
+                while True:
+                    ev = json.loads(await self._ws.recv())
+                    kind = ev.get("type", "") if isinstance(ev, dict) else ""
+                    if kind in ("session.created", "session.updated"):
+                        return
+                    if kind == "error":
+                        err = ev.get("error") or {}
+                        detail = err.get("message") or err.get("code") or "error"
+                        raise ProviderError(f"{self.vendor} realtime session refused: {detail}")
+                    if isinstance(ev, dict):
+                        self._pending.append(ev)
+        except TimeoutError:
+            return
+        except ConnectionClosed as exc:
+            raise ProviderError(f"{self.vendor} realtime closed during connect (code {exc.code})") from None
+        except ValueError:
+            raise ProviderError(f"{self.vendor} realtime sent a non-JSON message during connect") from None
 
     async def _send(self, payload: dict) -> None:
         if self._ws is None:
@@ -190,13 +229,32 @@ class OpenAIRealtimeBackend:
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         while True:
-            try:
-                ev = json.loads(await self._ws.recv())
-            except ConnectionClosed as exc:
-                yield LiveEvent("error", text=f"closed ({exc.code})")
-                yield LiveEvent("closed")
-                return
+            if self._pending:
+                ev = self._pending.pop(0)
+            else:
+                try:
+                    ev = json.loads(await self._ws.recv())
+                except ConnectionClosed as exc:
+                    yield LiveEvent("error", text=f"closed ({exc.code})")
+                    yield LiveEvent("closed")
+                    return
+                except (ValueError, TypeError, AttributeError):
+                    # Parwaz: a malformed frame ends Live loudly (error +
+                    # closed -> live.state off + Logs), never a silent
+                    # zombie session the client thinks is still listening.
+                    yield LiveEvent("error", text="provider sent a malformed message")
+                    yield LiveEvent("closed")
+                    return
+            if not isinstance(ev, dict):
+                continue
             kind = ev.get("type", "")
+            # Parwaz: remember the function_call item; the
+            # arguments.done event (Qwen's function-call signal) carries
+            # neither name nor call_id in the OpenAI event shape.
+            if kind in ("response.output_item.added", "response.output_item.done"):
+                item = ev.get("item") or {}
+                if item.get("type") == "function_call":
+                    self._call_item = item
             if kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
                 yield LiveEvent("transcript_out", text=ev.get("delta", ""))
             elif kind == "response.output_audio.delta":
@@ -219,7 +277,16 @@ class OpenAIRealtimeBackend:
                     args = json.loads(ev.get("arguments") or "{}")
                 except ValueError:
                     args = {"_raw": ev.get("arguments")}
-                yield LiveEvent("tool_call", call_id=ev.get("call_id", ""), name=ev.get("name", ""), args=args)
+                if not isinstance(args, dict):
+                    args = {"_raw": ev.get("arguments")}
+                yield LiveEvent(
+                    "tool_call",
+                    call_id=ev.get("call_id") or self._call_item.get("call_id", ""),
+                    name=ev.get("name") or self._call_item.get("name", ""),
+                    args=args,
+                )
+            elif kind == "response.cancelled":
+                yield LiveEvent("interrupted")
             elif kind == "response.done":
                 resp = ev.get("response") or {}
                 if resp.get("status") == "cancelled":
@@ -229,7 +296,7 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("turn_complete")
             elif kind == "error":
                 err = ev.get("error") or {}
-                yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
+                yield LiveEvent("error", text=str(err.get("message") or err.get("code") or "error")[:300])
 
     async def close(self) -> None:
         cm, self._cm, self._ws = self._cm, None, None

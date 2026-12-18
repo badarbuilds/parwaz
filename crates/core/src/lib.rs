@@ -24,4 +24,4 @@ pub mod session;
 pub mod transport;
 
 pub use brain_env::BrainSpawnEnv;
-pub use session::{Client, ClientConfig, PendingConfirm};
+pub use session::{CaptureOutcome, Client, ClientConfig, LivePhase, PendingConfirm};

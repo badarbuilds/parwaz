@@ -25,14 +25,26 @@
 //   test_provider_connection {provider, model} -> {ok, message, ...}
 //   list_windows {} -> [{id, title, appName, pid?}]
 //   transcribe_audio {audioBase64, mime} -> string | {text}
+//   Live mode 0.1.3 (ui/LIVE-CONTRACT.md, client in live.ts):
+//   start_live_session {source, provider, model, micDeviceId}
+//     provider 'gemini-live'|'openai-realtime'; model/micDeviceId null
+//     = provider default model / system default mic -> LiveState
+//   stop_live_session {source} -> LiveState
+//   get_live_state {} -> LiveState {active, phase, provider, model,
+//     sessionId, micDeviceId, startedAtMs}
+//   list_mic_devices {} -> [{id, label, isDefault}]
+//   set_live_mic_device {deviceId}   (null = system default)
 // HOST EVENTS: 'parwaz://session' (SessionEvent DTO, see session.ts),
 //   'parwaz://buddy-activated'/'-deactivated'/'-active-changed',
-//   'parwaz://buddy-pointer', 'parwaz://activated'.
+//   'parwaz://buddy-pointer', 'parwaz://activated',
+//   'parwaz://live' {kind:'state'|'transcript'|'say'|'action'|'error'|
+//     'stopped', phase?, ...} (live.ts LiveEventUi). Live lifecycle is
+//     also logged with source 'live' via 'parwaz://log' / get_logs.
 
 import type { Mode } from './store';
 
 /** True while task execution is simulated (Phase 0). UI labels rely on it. */
-export const APP_VERSION = '0.1.2';
+export const APP_VERSION = '0.1.3';
 
 /** True only in the browser preview (no Tauri host): tasks simulate. */
 export const IS_PREVIEW = typeof window === 'undefined' || !('__TAURI__' in window);

@@ -553,6 +553,15 @@ mod tests {
     fn registry_matches_brain_env_names() {
         // Spot-check the names brain/config.py DEFAULT_KEY_ENVS expects.
         assert_eq!(provider_info("gemini").unwrap().key_env, "GEMINI_API_KEY");
+        // Live mode (0.1.3) reuses these keys: Gemini Live reads
+        // GEMINI_API_KEY/GOOGLE_API_KEY, OpenAI Realtime OPENAI_API_KEY
+        // (LIVE-CONTRACT.md Lane A §3); env_for_brain injects both
+        // names for Gemini from the one Credential Manager entry.
+        assert_eq!(
+            provider_info("gemini").unwrap().key_env_fallbacks,
+            &["GOOGLE_API_KEY"]
+        );
+        assert_eq!(provider_info("openai").unwrap().key_env, "OPENAI_API_KEY");
         assert_eq!(
             provider_info("vercel").unwrap().key_env,
             "AI_GATEWAY_API_KEY"

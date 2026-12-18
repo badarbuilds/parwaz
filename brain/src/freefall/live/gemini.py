@@ -68,7 +68,7 @@ class GeminiLiveBackend:
         media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
     ):
         if not api_key:
-            raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
+            raise ProviderError("no Gemini API key (set GEMINI_API_KEY or GOOGLE_API_KEY)")
         self.model = model.removeprefix("models/")
         self.name = f"gemini-live:{self.model}"
         self._key = api_key
@@ -186,6 +186,7 @@ class GeminiLiveBackend:
 
 
 def create(model: str, config, **kw) -> GeminiLiveBackend:
+    kw.pop("speak", None)  # Parwaz: the model always answers by voice; LiveAgent gates playback
     return GeminiLiveBackend(
         model or "gemini-live-1",
         api_key=config.api_key("gemini"),

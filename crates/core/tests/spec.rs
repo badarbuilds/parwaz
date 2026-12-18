@@ -201,6 +201,18 @@ fn client_payloads_fit_the_spec() {
         },
     );
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));
+    keys_fit(
+        &s,
+        "LiveStart",
+        &LiveStart {
+            provider: Some("gemini-live:gemini-live-1".into()),
+            speak: Some(true),
+        },
+    );
+    keys_fit(&s, "LiveStart", &LiveStart::default());
+    for cap in LIVE_CAPABILITIES {
+        assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
+    }
     let _ = CaptureScope::FullScreen { display: 1 };
 }
 

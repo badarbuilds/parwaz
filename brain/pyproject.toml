@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 # stays `freefall` so the vendored code and the Rust clients' brain protocol
 # keep working unchanged; only the distribution name is Parwaz's.
 name = "parwaz-brain"
-version = "0.1.2"
+version = "0.1.3"
 description = "Parwaz brain: model-agnostic voice-and-screen computer-use agent (Python sidecar), based on Freefall (MIT)"
 readme = "README.md"
 license = { text = "MIT" }

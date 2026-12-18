@@ -13,16 +13,19 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::Backends;
 use freefall_client_core::consent::Gate;
 use freefall_client_core::privacy::CaptureScope;
-use freefall_client_core::protocol::{BrainEvent, Mode};
+use freefall_client_core::protocol::{BrainEvent, Mode, Speaker};
 use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::transport::{Transport, WsTransport};
-use freefall_client_core::{BrainSpawnEnv, Client, ClientConfig, disclosure, fakes, owner};
+use freefall_client_core::{
+    BrainSpawnEnv, CaptureOutcome, Client, ClientConfig, LivePhase, disclosure, fakes, owner,
+};
 use freefall_windows::brain as brain_spawn;
 
 use crate::fastpath::{self, FastAction, FastPathExecutor};
+use crate::live::{FramePacer, LiveTracker};
 use crate::{
-    ConfirmMode, ConsentKind, GuiCommand, LogLevel, LogSource, PARWAZ_CLIENT_NAME, PARWAZ_PLATFORM,
-    SessionEvent, SessionState, TaskSource, log_line,
+    ConfirmMode, ConsentKind, GuiCommand, LiveRole, LiveState, LogLevel, LogSource,
+    PARWAZ_CLIENT_NAME, PARWAZ_PLATFORM, SessionEvent, SessionState, TaskSource, log_line,
 };
 
 /// Settings the shell pushes in (Lane J). `env` holds key env vars
@@ -322,6 +325,19 @@ impl Engine {
                     );
                 }
                 GuiCommand::SettingsSnapshot(snapshot) => self.apply_settings(snapshot),
+                GuiCommand::LiveStart {
+                    session_id,
+                    mode,
+                    drive_consent,
+                    target_app,
+                    provider,
+                    speak,
+                } => self.run_live(session_id, mode, drive_consent, target_app, provider, speak),
+                // No Live session running: stop/interrupt are no-ops and
+                // mic chunks are dropped, never buffered.
+                GuiCommand::LiveStop
+                | GuiCommand::LiveInterrupt
+                | GuiCommand::LiveAudioIn { .. } => {}
                 GuiCommand::ConsentAnswer { .. } | GuiCommand::ConfirmationAnswer { .. } => {
                     self.log(
                         LogSource::Consent,
@@ -413,11 +429,13 @@ impl Engine {
             let mut cancel = false;
             while let Some(cmd) = self.try_cmd() {
                 match cmd {
-                    GuiCommand::StopTask => cancel = true,
+                    GuiCommand::StopTask | GuiCommand::LiveStop => cancel = true,
                     GuiCommand::Shutdown => {
                         self.shutdown_requested = true;
                         cancel = true;
                     }
+                    // Mic chunks are never buffered for later.
+                    GuiCommand::LiveAudioIn { .. } => {}
                     other => self.buffered.push_back(other),
                 }
             }
@@ -702,6 +720,636 @@ impl Engine {
         });
     }
 
+    // ---- Live mode ------------------------------------------------
+
+    fn emit_live_status(
+        &mut self,
+        session_id: &str,
+        tracker: &mut LiveTracker,
+        state: LiveState,
+        provider: Option<String>,
+        fps: Option<f64>,
+        audio_rate: Option<u32>,
+        error: Option<String>,
+    ) {
+        if tracker.set(state, provider, fps, audio_rate) || error.is_some() {
+            self.emit(SessionEvent::LiveStatus {
+                session_id: session_id.to_string(),
+                state: tracker.state,
+                provider: tracker.provider.clone(),
+                fps: tracker.fps,
+                audio_rate: tracker.audio_rate,
+                error,
+            });
+        }
+    }
+
+    fn fail_live(
+        &mut self,
+        session_id: &str,
+        tracker: &mut LiveTracker,
+        reason: String,
+        result: &str,
+    ) {
+        self.log(
+            LogSource::Voice,
+            LogLevel::Warn,
+            format!("live failed id={session_id} result={result}"),
+        );
+        self.emit_live_status(
+            session_id,
+            tracker,
+            LiveState::Failed,
+            None,
+            None,
+            None,
+            Some(reason),
+        );
+        self.emit(SessionEvent::Status {
+            state: SessionState::Idle,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_live(
+        &mut self,
+        session_id: String,
+        mode: Mode,
+        drive_consent: bool,
+        target_app: Option<String>,
+        provider: Option<String>,
+        speak: bool,
+    ) {
+        self.log(
+            LogSource::Voice,
+            LogLevel::Info,
+            format!(
+                "live started id={session_id} mode={} provider={} speak={speak}",
+                mode.as_str(),
+                spec_vendor(provider.as_deref())
+            ),
+        );
+        self.command_kinds.clear();
+        let mut tracker = LiveTracker::default();
+        self.emit_live_status(
+            &session_id,
+            &mut tracker,
+            LiveState::Starting,
+            None,
+            None,
+            None,
+            None,
+        );
+        self.emit(SessionEvent::Status {
+            state: SessionState::Starting,
+        });
+        if mode == Mode::Background && target_app.is_none() {
+            self.fail_live(
+                &session_id,
+                &mut tracker,
+                "Background mode needs a target app first".into(),
+                "no_target",
+            );
+            return;
+        }
+        let mut drive_consent = drive_consent;
+        if mode == Mode::Drive && !drive_consent {
+            drive_consent = self.ask_consent(
+                ConsentKind::Drive,
+                "Parwaz will move your mouse and type on this computer during Live mode. \
+                 Press Esc twice or Stop to take back control."
+                    .into(),
+            );
+            if !drive_consent {
+                self.fail_live(
+                    &session_id,
+                    &mut tracker,
+                    "Drive consent refused: Live did not start".into(),
+                    "consent_refused",
+                );
+                return;
+            }
+        }
+        if let Err(e) = self.ensure_brain() {
+            self.log(
+                LogSource::Brain,
+                LogLevel::Error,
+                format!("brain spawn failed {}", exit_code_tag(&e)),
+            );
+            self.fail_live(
+                &session_id,
+                &mut tracker,
+                format!("brain did not start: {e}"),
+                "brain_spawn",
+            );
+            return;
+        }
+        let (backends, scope) = match self.build_backends(mode, target_app.as_deref()) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.fail_live(&session_id, &mut tracker, e, "backends");
+                return;
+            }
+        };
+        let brain = self.brain.as_ref().expect("ensured above");
+        let mut client_cfg = ClientConfig::new(PARWAZ_CLIENT_NAME);
+        client_cfg.platform = Some(PARWAZ_PLATFORM.into());
+        client_cfg.mode = mode;
+        client_cfg.scope = scope;
+        client_cfg.drive_consent = drive_consent;
+        client_cfg.confirm = match self.settings.confirm_mode {
+            ConfirmMode::Deny => ConfirmPolicy::Deny,
+            ConfirmMode::Ask => ConfirmPolicy::Ask,
+            ConfirmMode::Approve => ConfirmPolicy::Approve,
+        };
+        client_cfg.owner_token = brain.owner_token.clone();
+        client_cfg.declare_live = true;
+        let transport = match WsTransport::connect(&brain.url, Duration::from_secs(5)) {
+            Ok(t) => t,
+            Err(e) => {
+                let hint = if brain.started.is_none() {
+                    format!(" {}", brain_spawn::START_HINT)
+                } else {
+                    String::new()
+                };
+                self.fail_live(
+                    &session_id,
+                    &mut tracker,
+                    format!("cannot reach the brain: {e}{hint}"),
+                    "connect",
+                );
+                return;
+            }
+        };
+        let mut client = Client::new(client_cfg, transport, backends);
+        self.wire_monitor(&mut client);
+        self.drive_live_client(
+            &mut client,
+            &session_id,
+            provider.as_deref(),
+            speak,
+            &mut tracker,
+        );
+        let _ = client.release_input();
+        self.emit(SessionEvent::Status {
+            state: SessionState::Idle,
+        });
+    }
+
+    /// Start the session, consent (including the Live recipient), send
+    /// `live.start`, pump until Live ends. Generic over transport so
+    /// tests drive it with `mem_pair`.
+    fn drive_live_client<T: Transport>(
+        &mut self,
+        client: &mut Client<T>,
+        session_id: &str,
+        provider: Option<&str>,
+        speak: bool,
+        tracker: &mut LiveTracker,
+    ) {
+        let created = match client.start(Duration::from_secs(5)) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_live(session_id, tracker, e, "session_start");
+                return;
+            }
+        };
+        let mut recipients = self.announce_brain(client, &created);
+        // Live streams mic + screen to the live provider, which
+        // session.created does not name. A named spec joins the
+        // remembered recipient gate; an unnamed one (brain-configured)
+        // asks every time, since consent cannot name who receives it.
+        match provider {
+            Some(spec) => {
+                if let Some(extra) = disclosure::live_recipient(spec, &disclosure::env_base_url)
+                    && !recipients.contains(&extra)
+                {
+                    recipients.push(extra);
+                }
+                if let Err(e) = self.check_recipient_consent(&recipients) {
+                    self.fail_live(session_id, tracker, e, "consent_refused");
+                    return;
+                }
+            }
+            None => {
+                let summary = format!(
+                    "Live mode streams your microphone and screen to the live model \
+                     provider configured in the brain, and {} also receive screen, \
+                     text or audio. Start Live?",
+                    if recipients.is_empty() {
+                        "no other hosted service".to_string()
+                    } else {
+                        recipients.join(", ")
+                    }
+                );
+                if !self.ask_consent(ConsentKind::RecipientDisclosure, summary) {
+                    self.fail_live(
+                        session_id,
+                        tracker,
+                        "no microphone or screen sent: you did not accept".into(),
+                        "consent_refused",
+                    );
+                    return;
+                }
+            }
+        }
+        match client.capture_once() {
+            Ok(true) => {}
+            Ok(false) => self.log(
+                LogSource::Session,
+                LogLevel::Warn,
+                "first capture sent no frame",
+            ),
+            Err(e) => {
+                self.fail_live(
+                    session_id,
+                    tracker,
+                    format!("capture failed: {e}"),
+                    "capture",
+                );
+                return;
+            }
+        }
+        self.drain_client_log(client);
+        if let Err(e) = client.live_start(provider, speak) {
+            self.fail_live(
+                session_id,
+                tracker,
+                format!("could not start Live: {e}"),
+                "live_start",
+            );
+            return;
+        }
+        self.emit(SessionEvent::Status {
+            state: SessionState::Live {
+                session_id: session_id.to_string(),
+            },
+        });
+        self.pump_live(client, session_id, tracker);
+    }
+
+    fn pump_live<T: Transport>(
+        &mut self,
+        client: &mut Client<T>,
+        session_id: &str,
+        tracker: &mut LiveTracker,
+    ) {
+        let mut pacer = FramePacer::new();
+        pacer.force_next();
+        // Agent voice muted after LiveInterrupt until its next turn.
+        let mut voice_muted = false;
+        let mut dropped_audio: u64 = 0;
+        // Set when the user asked to stop: wait briefly for the brain's
+        // live.state off, then end regardless.
+        let mut stop_deadline: Option<Instant> = None;
+        loop {
+            while let Some(cmd) = self.try_cmd() {
+                match cmd {
+                    GuiCommand::LiveAudioIn { pcm } => {
+                        if client.send_audio(&pcm).is_err() {
+                            dropped_audio += 1;
+                            if dropped_audio == 1 || dropped_audio % 500 == 0 {
+                                self.log(
+                                    LogSource::Voice,
+                                    LogLevel::Debug,
+                                    format!(
+                                        "live audio dropped chunks={dropped_audio} (live not on)"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    GuiCommand::LiveInterrupt => {
+                        voice_muted = true;
+                        pacer.force_next();
+                        let _ = client.take_voice_out();
+                        match client.interrupt_by_user() {
+                            Ok(()) => self.log(
+                                LogSource::Voice,
+                                LogLevel::Info,
+                                "live interrupted by user",
+                            ),
+                            Err(e) => {
+                                let _ = &e;
+                                self.log(LogSource::Voice, LogLevel::Warn, "live interrupt failed");
+                            }
+                        }
+                        self.emit(SessionEvent::LiveActivity {
+                            session_id: session_id.to_string(),
+                            who: LiveRole::Agent,
+                            active: false,
+                            interrupted: true,
+                        });
+                        if tracker.state == LiveState::AgentSpeaking {
+                            self.emit_live_status(
+                                session_id,
+                                tracker,
+                                LiveState::Listening,
+                                None,
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    GuiCommand::LiveStop | GuiCommand::StopTask => {
+                        if stop_deadline.is_none() {
+                            self.log(LogSource::Voice, LogLevel::Info, "live stopping (user)");
+                            self.emit_live_status(
+                                session_id,
+                                tracker,
+                                LiveState::Stopping,
+                                None,
+                                None,
+                                None,
+                                None,
+                            );
+                            let _ = client.live_stop();
+                            stop_deadline = Some(Instant::now() + Duration::from_secs(2));
+                        }
+                    }
+                    GuiCommand::Shutdown => {
+                        self.shutdown_requested = true;
+                        stop_client(client);
+                        self.emit_live_status(
+                            session_id,
+                            tracker,
+                            LiveState::Off,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        return;
+                    }
+                    GuiCommand::SettingsSnapshot(snapshot) => self.apply_settings(snapshot),
+                    GuiCommand::StartTask { task_id: other, .. } => {
+                        self.task_failed(
+                            Some(other),
+                            "Live mode is on; stop Live first".into(),
+                            "busy",
+                        );
+                    }
+                    GuiCommand::LiveStart {
+                        session_id: other, ..
+                    } => {
+                        self.emit(SessionEvent::LiveStatus {
+                            session_id: other,
+                            state: LiveState::Failed,
+                            provider: None,
+                            fps: None,
+                            audio_rate: None,
+                            error: Some("Live mode is already on".into()),
+                        });
+                    }
+                    GuiCommand::SetMode { mode } => {
+                        self.log(
+                            LogSource::Session,
+                            LogLevel::Info,
+                            format!("mode set to {} (applies after Live)", mode.as_str()),
+                        );
+                    }
+                    GuiCommand::ConsentAnswer { .. } | GuiCommand::ConfirmationAnswer { .. } => {
+                        self.log(LogSource::Consent, LogLevel::Warn, "stray answer ignored");
+                    }
+                }
+            }
+            // Risky Live actions confirm through the same card as tasks:
+            // core parks the request, the answer returns via reply_confirm,
+            // countdown expiry / stop deny in core.
+            self.drain_confirm_answers(client);
+            if self.check_brain_exited() {
+                self.fail_live(
+                    session_id,
+                    tracker,
+                    "the brain exited during Live".into(),
+                    "brain_exited",
+                );
+                return;
+            }
+            match client.poll_user() {
+                Ok(_) if client.stopped() => {
+                    self.log(LogSource::Voice, LogLevel::Info, "live stopped (Esc twice)");
+                    self.emit_live_status(
+                        session_id,
+                        tracker,
+                        LiveState::Off,
+                        None,
+                        None,
+                        None,
+                        Some("Stopped by you (Esc twice)".into()),
+                    );
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.fail_live(session_id, tracker, e, "failed");
+                    return;
+                }
+            }
+            match client.pump(Duration::from_millis(20)) {
+                Ok(Some(event)) => {
+                    if self.handle_live_event(
+                        event,
+                        client,
+                        session_id,
+                        tracker,
+                        &mut pacer,
+                        &mut voice_muted,
+                    ) {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if stop_deadline.is_some() {
+                        self.emit_live_status(
+                            session_id,
+                            tracker,
+                            LiveState::Off,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    } else {
+                        self.fail_live(session_id, tracker, e, "failed");
+                    }
+                    return;
+                }
+            }
+            if client.stopped() {
+                self.emit_live_status(
+                    session_id,
+                    tracker,
+                    LiveState::Off,
+                    None,
+                    None,
+                    None,
+                    Some("Stopped by you (Esc twice)".into()),
+                );
+                return;
+            }
+            // Agent voice out, in order, unless muted by an interrupt.
+            let rate = client.live_audio_rate();
+            for pcm in client.take_voice_out() {
+                if !voice_muted && stop_deadline.is_none() {
+                    self.emit(SessionEvent::LiveAudioOut {
+                        session_id: session_id.to_string(),
+                        pcm,
+                        sample_rate: rate,
+                    });
+                }
+            }
+            self.drain_client_log(client);
+            if stop_deadline.is_some_and(|d| Instant::now() >= d) {
+                self.log(
+                    LogSource::Voice,
+                    LogLevel::Warn,
+                    "live stop not confirmed by brain; ending anyway",
+                );
+                self.emit_live_status(session_id, tracker, LiveState::Off, None, None, None, None);
+                return;
+            }
+            let now = Instant::now();
+            if stop_deadline.is_none()
+                && client.live_phase() == LivePhase::On
+                && pacer.capture_due(now)
+            {
+                let force = pacer.take_force(now);
+                match client.capture_once_if_changed(force) {
+                    Ok(outcome) => pacer.note_capture(now, outcome == CaptureOutcome::Sent),
+                    Err(_) => {
+                        pacer.note_capture(now, false);
+                        self.log(LogSource::Session, LogLevel::Warn, "capture failed");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns true when Live has ended.
+    fn handle_live_event<T: Transport>(
+        &mut self,
+        event: BrainEvent,
+        client: &mut Client<T>,
+        session_id: &str,
+        tracker: &mut LiveTracker,
+        pacer: &mut FramePacer,
+        voice_muted: &mut bool,
+    ) -> bool {
+        match event {
+            BrainEvent::LiveState(state) => {
+                if state.on {
+                    self.log(
+                        LogSource::Voice,
+                        LogLevel::Info,
+                        format!(
+                            "live on provider={} model={}",
+                            spec_vendor(state.provider.as_deref()),
+                            spec_model(state.provider.as_deref())
+                        ),
+                    );
+                    pacer.force_next();
+                    self.emit_live_status(
+                        session_id,
+                        tracker,
+                        LiveState::Listening,
+                        state.provider.clone(),
+                        state.fps,
+                        state.audio_rate,
+                        None,
+                    );
+                    false
+                } else if tracker.state == LiveState::Starting {
+                    let reason = state
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Live mode did not start".into());
+                    self.fail_live(session_id, tracker, reason, "refused");
+                    true
+                } else {
+                    self.log(LogSource::Voice, LogLevel::Info, "live off");
+                    self.emit_live_status(
+                        session_id,
+                        tracker,
+                        LiveState::Off,
+                        state.provider.clone(),
+                        None,
+                        None,
+                        state.error.clone(),
+                    );
+                    true
+                }
+            }
+            BrainEvent::LiveTranscript(tr) => {
+                let role = match tr.role {
+                    Speaker::User => LiveRole::User,
+                    Speaker::Agent => LiveRole::Agent,
+                };
+                let is_final = tr.is_final.unwrap_or(false);
+                // Transcript text goes to the UI only, never the log.
+                self.emit(SessionEvent::LiveTranscript {
+                    session_id: session_id.to_string(),
+                    role,
+                    text: tr.text,
+                    is_final,
+                });
+                if role == LiveRole::Agent && !is_final && tracker.state == LiveState::Listening {
+                    self.emit_live_status(
+                        session_id,
+                        tracker,
+                        LiveState::AgentSpeaking,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                false
+            }
+            BrainEvent::LiveActivity(act) => {
+                let who = match act.who {
+                    Speaker::User => LiveRole::User,
+                    Speaker::Agent => LiveRole::Agent,
+                };
+                let interrupted = act.interrupted.unwrap_or(false);
+                pacer.set_activity(who, act.active);
+                if who == LiveRole::Agent && act.active {
+                    *voice_muted = false; // a new agent turn may speak
+                }
+                self.emit(SessionEvent::LiveActivity {
+                    session_id: session_id.to_string(),
+                    who,
+                    active: act.active,
+                    interrupted,
+                });
+                let next = match (who, act.active) {
+                    (LiveRole::User, true) => Some(LiveState::UserSpeaking),
+                    (LiveRole::Agent, true) => Some(LiveState::AgentSpeaking),
+                    (_, false) => Some(LiveState::Listening),
+                };
+                if let Some(next) = next
+                    && matches!(
+                        tracker.state,
+                        LiveState::Listening | LiveState::UserSpeaking | LiveState::AgentSpeaking
+                    )
+                {
+                    self.emit_live_status(session_id, tracker, next, None, None, None, None);
+                }
+                false
+            }
+            BrainEvent::Commands(commands) => {
+                pacer.note_commands(Instant::now());
+                self.handle_brain_event(BrainEvent::Commands(commands), session_id, true)
+            }
+            other => {
+                let _ = client;
+                self.handle_brain_event(other, session_id, true)
+            }
+        }
+    }
+
     /// Returns true when the fast action completed the task.
     fn run_fast_path(&mut self, task_id: &str, action: &FastAction) -> bool {
         self.emit(SessionEvent::Status {
@@ -830,16 +1478,14 @@ impl Engine {
         }
     }
 
-    /// Start the session, consent, send the task, pump until done.
-    /// Generic over transport so tests drive it with `mem_pair`.
-    fn drive_client<T: Transport>(&mut self, client: &mut Client<T>, task_id: &str, text: &str) {
-        let created = match client.start(Duration::from_secs(5)) {
-            Ok(c) => c,
-            Err(e) => {
-                self.fail(task_id, &e);
-                return;
-            }
-        };
+    /// BrainReady event + provider/STT/disclosure logs; returns the
+    /// recipient list consent must cover. Provider/STT names + models
+    /// only, never keys.
+    fn announce_brain<T: Transport>(
+        &mut self,
+        client: &Client<T>,
+        created: &freefall_client_core::protocol::SessionCreated,
+    ) -> Vec<String> {
         let verified = client.cfg.owner_token.is_some();
         self.emit(SessionEvent::BrainReady {
             provider: created.provider.clone(),
@@ -875,18 +1521,33 @@ impl Engine {
         self.log(
             LogSource::Provider,
             LogLevel::Info,
-            disclosure::line(&created, &disclosure::env_base_url),
+            disclosure::line(created, &disclosure::env_base_url),
         );
         // Recipient consent before the first frame. The ask closure
         // emits the card and blocks on the answer channel; Stop
         // during the wait is handled by ask_consent's polling, so the
         // closure delegates through a shared slot.
-        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
+        let mut recipients = disclosure::recipients(created, &disclosure::env_base_url);
         if let Some(brain) = &self.brain
             && let Some(extra) = disclosure::brain_recipient(&brain.url)
         {
             recipients.push(extra);
         }
+        recipients
+    }
+
+    /// Start the session, consent, send the task, pump until done.
+    /// Generic over transport so tests drive it with `mem_pair`.
+    fn drive_client<T: Transport>(&mut self, client: &mut Client<T>, task_id: &str, text: &str) {
+        let created = match client.start(Duration::from_secs(5)) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail(task_id, &e);
+                return;
+            }
+        };
+        let recipients = self.announce_brain(client, &created);
+        // Recipient consent before the first frame.
         if let Err(e) = self.check_recipient_consent(&recipients) {
             self.fail(task_id, &e);
             return;
@@ -1005,6 +1666,39 @@ impl Engine {
         self.forward_brain_notes();
     }
 
+    fn drain_confirm_answers<T: Transport>(&mut self, client: &mut Client<T>) {
+        let answers: Vec<(String, bool)> = match self.confirm_rx.lock() {
+            Ok(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            Err(_) => Vec::new(),
+        };
+        for (confirm_id, approved) in answers {
+            match client.reply_confirm(&confirm_id, approved) {
+                Ok(true) => self.log(
+                    LogSource::Consent,
+                    LogLevel::Info,
+                    format!("confirmation decision confirm={confirm_id} approved=true"),
+                ),
+                Ok(false) if approved => self.log(
+                    LogSource::Consent,
+                    LogLevel::Warn,
+                    format!(
+                        "confirmation decision confirm={confirm_id} approved=false reason=late"
+                    ),
+                ),
+                Ok(false) => self.log(
+                    LogSource::Consent,
+                    LogLevel::Info,
+                    format!("confirmation decision confirm={confirm_id} approved=false"),
+                ),
+                Err(_) => self.log(
+                    LogSource::Consent,
+                    LogLevel::Warn,
+                    "stale confirmation answer ignored",
+                ),
+            }
+        }
+    }
+
     fn pump_task<T: Transport>(&mut self, client: &mut Client<T>, task_id: &str) {
         let deadline = Instant::now() + self.cfg.task_timeout;
         let mut last_frame = Instant::now();
@@ -1049,6 +1743,19 @@ impl Engine {
                             format!("mode set to {} (applies to the next task)", mode.as_str()),
                         );
                     }
+                    GuiCommand::LiveStart { session_id, .. } => {
+                        self.emit(SessionEvent::LiveStatus {
+                            session_id,
+                            state: LiveState::Failed,
+                            provider: None,
+                            fps: None,
+                            audio_rate: None,
+                            error: Some("a task is already running".into()),
+                        });
+                    }
+                    GuiCommand::LiveStop
+                    | GuiCommand::LiveInterrupt
+                    | GuiCommand::LiveAudioIn { .. } => {}
                     GuiCommand::ConsentAnswer { .. } | GuiCommand::ConfirmationAnswer { .. } => {
                         self.log(LogSource::Consent, LogLevel::Warn, "stray answer ignored");
                     }
@@ -1058,36 +1765,7 @@ impl Engine {
             // request (ConfirmPolicy::Ask). Countdown expiry denies
             // inside core pump/poll_user; a late approval is sent as
             // a denial and reported as such, never faked.
-            let answers: Vec<(String, bool)> = match self.confirm_rx.lock() {
-                Ok(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
-                Err(_) => Vec::new(),
-            };
-            for (confirm_id, approved) in answers {
-                match client.reply_confirm(&confirm_id, approved) {
-                    Ok(true) => self.log(
-                        LogSource::Consent,
-                        LogLevel::Info,
-                        format!("confirmation decision confirm={confirm_id} approved=true"),
-                    ),
-                    Ok(false) if approved => self.log(
-                        LogSource::Consent,
-                        LogLevel::Warn,
-                        format!(
-                            "confirmation decision confirm={confirm_id} approved=false reason=late"
-                        ),
-                    ),
-                    Ok(false) => self.log(
-                        LogSource::Consent,
-                        LogLevel::Info,
-                        format!("confirmation decision confirm={confirm_id} approved=false"),
-                    ),
-                    Err(_) => self.log(
-                        LogSource::Consent,
-                        LogLevel::Warn,
-                        "stale confirmation answer ignored",
-                    ),
-                }
-            }
+            self.drain_confirm_answers(client);
 
             if Instant::now() >= deadline {
                 stop_client(client);
@@ -1127,7 +1805,7 @@ impl Engine {
             }
             match client.pump(Duration::from_millis(50)) {
                 Ok(Some(event)) => {
-                    if self.handle_brain_event(event, task_id) {
+                    if self.handle_brain_event(event, task_id, false) {
                         return;
                     }
                 }
@@ -1156,8 +1834,12 @@ impl Engine {
         }
     }
 
-    /// Returns true when the task is finished.
-    fn handle_brain_event(&mut self, event: BrainEvent, task_id: &str) -> bool {
+    /// Returns true when the task is finished. In Live (`live: true`)
+    /// nothing here finishes the session: a delegated task ending or a
+    /// brain error is a step, and Live ends only via `live.state`,
+    /// stop, or Esc-twice. Live events themselves are handled by the
+    /// live loop, not here.
+    fn handle_brain_event(&mut self, event: BrainEvent, task_id: &str, live: bool) -> bool {
         match event {
             BrainEvent::Say(say) => self.emit(SessionEvent::Say { text: say.text }),
             BrainEvent::Label(label) => self.emit(SessionEvent::Label {
@@ -1206,7 +1888,7 @@ impl Engine {
                 });
             }
             BrainEvent::TaskUpdated(update) => match update.state.as_str() {
-                "done" => {
+                "done" if !live => {
                     self.task_done(
                         task_id.to_string(),
                         if update.title.is_empty() {
@@ -1217,7 +1899,7 @@ impl Engine {
                     );
                     return true;
                 }
-                "stopped" => {
+                "stopped" if !live => {
                     self.task_failed(Some(task_id.to_string()), "task stopped".into(), "stopped");
                     return true;
                 }
@@ -1252,12 +1934,16 @@ impl Engine {
                         error.message
                     ),
                 );
-                if matches!(error.code.as_str(), "missing_key" | "dry_run_only") {
+                if !live && matches!(error.code.as_str(), "missing_key" | "dry_run_only") {
                     self.task_failed(Some(task_id.to_string()), error.message, "brain_error");
                     return true;
                 }
             }
-            BrainEvent::SessionCreated(_) | BrainEvent::AxQuery(_) => {}
+            BrainEvent::SessionCreated(_)
+            | BrainEvent::AxQuery(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::LiveActivity(_) => {}
             BrainEvent::Other(kind) => {
                 self.log(
                     LogSource::Brain,
@@ -1971,9 +2657,10 @@ mod tests {
         let answer_events = events.clone();
         let answerer = std::thread::spawn(move || {
             for _ in 0..200 {
-                let asked = answer_events.lock().unwrap().iter().any(|e| {
-                    matches!(e, SessionEvent::ConfirmationRequest { confirm_id, .. } if confirm_id == "c9")
-                });
+                let asked =
+                    answer_events.lock().unwrap().iter().any(
+                        |e| matches!(e, SessionEvent::ConfirmationRequest { confirm_id, .. } if confirm_id == "c9"),
+                    );
                 if asked {
                     let _ = confirm_tx.send(("c9".to_string(), true));
                     return;
@@ -2003,5 +2690,253 @@ mod tests {
             SessionEvent::TaskDone { task_id, summary }
                 if task_id == "t3" && summary == "Sent"
         )));
+    }
+
+    /// Fake Live brain: session.create -> created; live.start -> on +
+    /// activity + voice + transcript + a confirm request; live.stop ->
+    /// off. Records text frames and binary kinds it receives.
+    fn fake_live_brain(
+        mut brain_end: freefall_client_core::transport::MemTransport,
+        refuse: bool,
+    ) -> std::thread::JoinHandle<(Vec<String>, Vec<u8>)> {
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut kinds = Vec::new();
+            loop {
+                match brain_end.recv(Duration::from_secs(5)) {
+                    Ok(Some(Incoming::Text(text))) => {
+                        seen.push(text.clone());
+                        if text.contains("session.create") {
+                            let created = SessionCreated {
+                                session: "s1".into(),
+                                brain: "fake".into(),
+                                provider: Some("gemini:gemini-3.5-flash-lite".into()),
+                                decider: Some("local".into()),
+                                stt: Some("off".into()),
+                                voice_local: Some(true),
+                                owner_proof: None,
+                            };
+                            let _ = brain_end.send_text(encode(
+                                ev::SESSION_CREATED,
+                                Some("s1"),
+                                0.0,
+                                1,
+                                &created,
+                            ));
+                        } else if text.contains("live.start") {
+                            if refuse {
+                                let _ = brain_end.send_text(
+                                    r#"{"type":"live.state","session":"s1","ts":0,"data":{"on":false,"provider":"fake:fixture","error":"no key"}}"#.into(),
+                                );
+                            } else {
+                                for reply in [
+                                    r#"{"type":"live.state","session":"s1","ts":0,"data":{"on":true,"provider":"fake:fixture","fps":1,"audio_rate":24000}}"#,
+                                    r#"{"type":"live.activity","session":"s1","ts":0,"data":{"who":"agent","active":true}}"#,
+                                    r#"{"type":"live.transcript","session":"s1","ts":0,"data":{"role":"agent","text":"hello","final":false}}"#,
+                                    r#"{"type":"confirm.request","session":"s1","ts":0,"data":{"confirm_id":"k1","summary":"send it","countdown_s":60}}"#,
+                                ] {
+                                    let _ = brain_end.send_text(reply.into());
+                                }
+                                let _ = brain_end.send_binary(freefall_client_core::media::encode(
+                                    freefall_client_core::media::MediaKind::VoiceOut,
+                                    0.0,
+                                    1,
+                                    &[7, 0, 6, 0],
+                                ));
+                            }
+                        } else if text.contains("live.stop") {
+                            let _ = brain_end.send_text(
+                                r#"{"type":"live.state","session":"s1","ts":0,"data":{"on":false,"provider":"fake:fixture"}}"#.into(),
+                            );
+                            break;
+                        }
+                    }
+                    Ok(Some(Incoming::Binary(bytes))) => kinds.push(bytes[0]),
+                    _ => break,
+                }
+                if refuse && seen.iter().any(|t| t.contains("live.start")) {
+                    // Give any (wrong) audio a chance to arrive, then end.
+                    match brain_end.recv(Duration::from_millis(300)) {
+                        Ok(Some(Incoming::Binary(bytes))) => kinds.push(bytes[0]),
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+            (seen, kinds)
+        })
+    }
+
+    fn live_test_engine() -> (
+        Engine,
+        std::sync::mpsc::Sender<GuiCommand>,
+        std::sync::mpsc::Sender<(String, bool)>,
+        Arc<Mutex<Vec<SessionEvent>>>,
+    ) {
+        let (sink, events) = collect();
+        let (mut engine, cmd_tx, _consent_tx, confirm_tx) = fake_engine(sink);
+        let dir = std::env::temp_dir().join(format!("parwaz-consent-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let consent_path = dir.join("consent.json");
+        std::fs::write(&consent_path, r#"{"accepted":["Google"]}"#).unwrap();
+        engine.cfg.consent_path = Some(consent_path);
+        (engine, cmd_tx, confirm_tx, events)
+    }
+
+    fn live_test_client(
+        client_end: freefall_client_core::transport::MemTransport,
+    ) -> Client<freefall_client_core::transport::MemTransport> {
+        let (backends, _handles) = fakes::backends(None);
+        let mut cfg = ClientConfig::new(PARWAZ_CLIENT_NAME);
+        cfg.platform = Some(PARWAZ_PLATFORM.into());
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        cfg.declare_live = true;
+        cfg.confirm = ConfirmPolicy::Ask;
+        Client::new(cfg, client_end, backends)
+    }
+
+    #[test]
+    fn live_session_end_to_end_with_fake_brain() {
+        let (mut engine, cmd_tx, confirm_tx, events) = live_test_engine();
+        let (client_end, brain_end) = mem_pair();
+        let brain = fake_live_brain(brain_end, false);
+        // GUI side: mic chunks, confirm answer, interrupt, stop.
+        let gui = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            for _ in 0..3 {
+                let _ = cmd_tx.send(GuiCommand::LiveAudioIn {
+                    pcm: vec![1, 0, 2, 0],
+                });
+            }
+            let _ = confirm_tx.send(("k1".into(), true));
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = cmd_tx.send(GuiCommand::LiveInterrupt);
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = cmd_tx.send(GuiCommand::LiveStop);
+        });
+        let mut client = live_test_client(client_end);
+        let mut tracker = LiveTracker::default();
+        engine.drive_live_client(
+            &mut client,
+            "live1",
+            Some("fake:fixture"),
+            true,
+            &mut tracker,
+        );
+        drop(client);
+        gui.join().unwrap();
+        let (seen, kinds) = brain.join().unwrap();
+        let create = seen
+            .iter()
+            .find(|t| t.contains("session.create"))
+            .expect("create");
+        assert!(
+            create.contains(r#""live""#) && create.contains(r#""voice.out""#),
+            "{create}"
+        );
+        let start = seen
+            .iter()
+            .find(|t| t.contains("live.start"))
+            .expect("live.start");
+        assert!(
+            start.contains("fake:fixture") && start.contains(r#""speak":true"#),
+            "{start}"
+        );
+        assert!(kinds.contains(&2), "mic audio reached brain: {kinds:?}");
+        assert!(kinds.contains(&1), "screen frame reached brain: {kinds:?}");
+        assert!(
+            seen.iter()
+                .any(|t| t.contains("confirm.reply") && t.contains(r#""approved":true"#)),
+            "confirmation card answer reached brain: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|t| t.contains("input.nack") && t.contains("user-input")),
+            "interrupt NACKed without ending Live: {seen:?}"
+        );
+        assert!(seen.iter().any(|t| t.contains("live.stop")), "{seen:?}");
+        let events = events.lock().unwrap();
+        let states: Vec<LiveState> = events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::LiveStatus { state, .. } => Some(*state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                LiveState::Listening,
+                LiveState::AgentSpeaking,
+                LiveState::Listening,
+                LiveState::Stopping,
+                LiveState::Off
+            ],
+            "events: {events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::LiveTranscript { role: LiveRole::Agent, text, .. } if text == "hello"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::LiveAudioOut { pcm, sample_rate: 24000, .. } if pcm == &vec![7, 0, 6, 0]
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::LiveActivity {
+                who: LiveRole::Agent,
+                interrupted: true,
+                ..
+            }
+        )));
+        // Transcript text never reaches the log.
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            SessionEvent::LogLine { message, .. } if message.contains("hello")
+        )));
+    }
+
+    #[test]
+    fn live_refusal_fails_with_reason_and_sends_no_audio() {
+        let (mut engine, cmd_tx, _confirm_tx, events) = live_test_engine();
+        let (client_end, brain_end) = mem_pair();
+        let brain = fake_live_brain(brain_end, true);
+        let gui = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = cmd_tx.send(GuiCommand::LiveAudioIn { pcm: vec![1, 0] });
+        });
+        let mut client = live_test_client(client_end);
+        let mut tracker = LiveTracker::default();
+        // Starting is what run_live emits before drive_live_client.
+        engine.emit_live_status(
+            "live2",
+            &mut tracker,
+            LiveState::Starting,
+            None,
+            None,
+            None,
+            None,
+        );
+        engine.drive_live_client(
+            &mut client,
+            "live2",
+            Some("fake:fixture"),
+            false,
+            &mut tracker,
+        );
+        drop(client);
+        gui.join().unwrap();
+        let (_seen, kinds) = brain.join().unwrap();
+        assert!(!kinds.contains(&2), "no mic audio after refusal: {kinds:?}");
+        let events = events.lock().unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                SessionEvent::LiveStatus { state: LiveState::Failed, error: Some(err), .. } if err == "no key"
+            )),
+            "events: {events:?}"
+        );
     }
 }

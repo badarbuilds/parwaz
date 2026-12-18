@@ -97,6 +97,9 @@ def _config_from_args(args) -> Config:
         "stt_language": getattr(args, "stt_language", None),
         "tts": getattr(args, "tts", None),
         "tts_voice": getattr(args, "tts_voice", None),
+        # Parwaz: the app's Live choice at spawn, like provider/decider/stt
+        # (serve --live-provider); FREEFALL_LIVE_PROVIDER also works.
+        "live_provider": getattr(args, "live_provider", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
     }
@@ -1566,7 +1569,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve", help="listen for v1 app sessions")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
-    for key in ("provider", "decider", "stt", "tts", "tts-voice", "config"):
+    for key in ("provider", "decider", "stt", "tts", "tts-voice", "live-provider", "config"):
         serve.add_argument("--" + key)
     serve.add_argument(
         "--app-provider",

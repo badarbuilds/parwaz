@@ -49,6 +49,13 @@
 @keyframes thought-dot { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
 .buddy[data-state="thinking"] .buddy-rig { animation: buddy-bob 1.8s var(--ease) infinite; }
 @keyframes buddy-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+/* Speaking (Live reply): open mouth moving, gentle bob, no rings —
+   rings mean "I can hear you", the open mouth means "I am talking". */
+.buddy[data-state="speaking"] .mouth { opacity: 0; }
+.buddy[data-state="speaking"] .mouth-open { opacity: 1; animation: buddy-speak 0.42s var(--ease) infinite alternate; transform-box: fill-box; transform-origin: center; }
+@keyframes buddy-speak { from { transform: scaleY(0.55); } to { transform: scaleY(1.15); } }
+.buddy[data-state="speaking"] .head-tilt { transform: rotate(3deg); }
+.buddy[data-state="speaking"] .buddy-rig { animation: buddy-bob 1.4s var(--ease) infinite; }
 .buddy[data-state="acting"] .wing-r { transform: rotate(-58deg); }
 .buddy[data-state="acting"] .head-tilt { transform: rotate(4deg); }
 .buddy[data-state="acting"] .buddy-rig { animation: buddy-bob 0.9s var(--ease) infinite; }
@@ -102,6 +109,28 @@
 .buddy.giggle .buddy-rig { animation: antic-squash 0.7s var(--ease-pop) 2; }
 .buddy.giggle .happy-eye { opacity: 1; }
 .buddy.giggle .eyes-wrap { opacity: 0; animation: none; }
+
+/* LIVE badge: solid accent chip inside the buddy box (top-right), shown
+   only while a Live session is up. Text, not an icon — the state is
+   readable at a glance on the desktop. No gradient, no glow. */
+.buddy-live-badge {
+  position: absolute; top: 2px; right: 2px; z-index: 4;
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 16px; padding: 0 6px; border-radius: var(--r-chip);
+  background: var(--accent); color: #ffffff;
+  border: 1px solid var(--surface);
+  font-size: 9px; font-weight: 700; letter-spacing: 0.08em; line-height: 1;
+  pointer-events: none; user-select: none;
+}
+.buddy-live-badge[hidden] { display: none; }
+.buddy-live-dot {
+  width: 5px; height: 5px; border-radius: 50%; background: #ffffff; flex: none;
+  animation: dot-pulse 1.2s var(--ease) infinite;
+}
+/* Phase tints on the pill dot come from buddy.ts; the pill itself stays
+   the one component-kit pill in every phase. */
+.buddy-pill[data-phase="speaking"] { color: var(--ok); }
+.buddy-pill[data-phase="error"] { color: var(--danger); }
 
 /* Bubble + status pill placement inside buddy-wrap */
 .buddy-bubble { position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%); width: max-content; max-width: 300px; z-index: 5; }
@@ -177,7 +206,8 @@ body.view-companion .buddy { overflow: visible !important; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .buddy-rig, .buddy .eyes-wrap, .buddy-rings span,
+  .buddy-rig, .buddy .eyes-wrap, .buddy-rings span, .buddy-live-dot,
+  .buddy[data-state="speaking"] .mouth-open,
   .buddy.pressed .buddy-rig, .buddy.dragging .buddy-rig,
   .buddy[class*="antic-"] .buddy-rig, .buddy[class*="antic-"] .wing-l,
   .buddy[class*="antic-"] .wing-r, .buddy.giggle .buddy-rig {

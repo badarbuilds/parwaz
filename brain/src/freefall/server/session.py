@@ -1442,12 +1442,26 @@ class Session:
     async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
 
-        if self.live is not None or self.guard_tripped():
+        if self.live is not None:
+            # Parwaz: a repeated live.start is idempotent and always answered
+            # with a live.state, so a client that missed the first one (or
+            # double-clicked Live) never waits forever for a reply.
+            backend = self.live.backend
+            await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
             return
         self.live_starts += 1  # before any await or refusal: this attempt reports for itself
         cfg = self.cfg
+        if self.guard_tripped():
+            log("refused live.start: frame guard tripped", "warn", "voice")
+            await self.emit(
+                "live.state", on=False, provider=redact(str(provider or cfg.live_provider)[:256]),
+                error="Live mode is off: the frame guard tripped",
+            )
+            raise LiveStartError("live mode is off: the frame guard tripped")
         if provider is not None and not isinstance(provider, str):
-            raise ValueError("invalid live provider")
+            log("refused live.start: provider is not a string", "warn", "voice")
+            await self.emit("live.state", on=False, provider="", error="invalid live provider")
+            raise LiveStartError("invalid live provider")
         spec = provider or cfg.live_provider
         # The app that started the brain sends the user's Live choice; any
         # other client picks only what the brain's config allows (#957/#958).
@@ -1463,14 +1477,22 @@ class Session:
             # Mac" (stt = whisper-local) rules that out, so refuse in code.
             # A speech model the brain runs itself does too, with that switch
             # off: name the model then (#1237).
-            why = f"{cfg.stt} is in use on this Mac" if is_local(cfg.stt) else "Voice stays on this Mac is on"
+            # Parwaz: platform-neutral wording (the client is Windows), and
+            # LiveStartError so receive() does not also send a generic
+            # bad_event error after this live.state.
+            why = (
+                f"{cfg.stt} is in use on this computer"
+                if is_local(cfg.stt)
+                else "Voice stays on this computer is on"
+            )
+            log(f"refused live.start provider={hostlog.split_spec(spec)[0]}: voice stays local", "warn", "voice")
             await self.emit(
                 "live.state",
                 on=False,
                 provider=spec,
                 error=f"{why}: Live mode would stream your voice to its model",
             )
-            raise ValueError("live mode is off while voice stays on this Mac")
+            raise LiveStartError("live mode is off while voice stays on this computer")
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a
         # fallback only when the brain's config allows it too.
@@ -1486,13 +1508,22 @@ class Session:
         for n, candidate in enumerate(candidates):
             backend = None
             try:
-                backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
+                # Parwaz: speak must reach the backend too — OpenAI/Qwen
+                # only produce voice when their session asks for audio
+                # output; LiveAgent alone gating audio_out was not enough.
+                backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms, speak=speak)
                 grounder = None
                 if cfg.grounder:
                     try:
                         grounder = ProviderGrounder(cfg.grounder, cfg)
-                    except Exception:
+                    except Exception as exc:
                         grounder = None
+                        log(
+                            f"live grounder unavailable provider={hostlog.split_spec(cfg.grounder)[0]} "
+                            f"error={type(exc).__name__}; find uses accessibility only",
+                            "warn",
+                            "voice",
+                        )
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None
@@ -1519,6 +1550,20 @@ class Session:
         self.live = agent
         self.drop_audio()
         self.audio_overflow = False
+        # Consent surface for the Logs section: every vendor that can
+        # receive screen/voice during Live, by name only. The live model
+        # gets mic + frames; the decider gets frames (check + safety
+        # gate), the grounder gets frames (find), and a delegated task
+        # goes to the planner. See LIVE-CONTRACT.md.
+        log(
+            f"live started provider={hostlog.split_spec(backend.name)[0]} "
+            f"model={hostlog.split_spec(backend.name)[1]} speak={str(bool(speak)).lower()} "
+            f"decider={hostlog.split_spec(cfg.decider)[0]} "
+            f"grounder={hostlog.split_spec(cfg.grounder)[0] if cfg.grounder else 'none'} "
+            f"planner={hostlog.split_spec(cfg.provider)[0]}",
+            "info",
+            "consent",
+        )
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         # Listening tells clients to drop pending commands and release held input.
         if not self.turn_busy():
@@ -1529,6 +1574,12 @@ class Session:
         if agent is None:
             return
         starts = self.live_starts
+        log(
+            f"live stopped provider={hostlog.split_spec(agent.backend.name)[0]} "
+            f"disconnected={str(bool(disconnected)).lower()}",
+            "warn" if disconnected else "info",
+            "voice",
+        )
         try:
             await agent.close()
         finally:

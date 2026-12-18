@@ -96,8 +96,13 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
+/// Capabilities every client here implements.
 pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+
+/// Live-mode capabilities, declared in `session.create` only by a client
+/// that can stream microphone audio and play the agent voice (the Parwaz
+/// session engine; the headless runner does not declare them).
+pub const LIVE_CAPABILITIES: [&str; 2] = ["live", "voice.out"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -325,6 +330,21 @@ pub struct AxResult {
     pub frame: Option<[u32; 2]>,
 }
 
+/// `live.start`: begin a Live session. Both fields optional: no provider
+/// means the brain's configured `live_provider`; spoken replies are
+/// opt-in (`speak: true`), transcripts arrive either way.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct LiveStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speak: Option<bool>,
+}
+
+/// Empty payload (`live.stop`, `input.audio.end`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Empty {}
+
 // ------------------------------------------------------------------ brain -> client
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -423,6 +443,60 @@ pub struct AxQuery {
     pub app: Option<String>,
 }
 
+/// `live.state`: Live turned on or off. `on: false` with `error` after a
+/// `live.start` means the start was refused (no key, voice-stays-local,
+/// provider unreachable); the session itself stays open for a retry.
+/// `fps` is the provider's frame cap, `audio_rate` the PCM16 rate both
+/// ways (24000 today).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub audio_rate: Option<u32>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Speaker {
+    User,
+    Agent,
+}
+
+impl Speaker {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Speaker::User => "user",
+            Speaker::Agent => "agent",
+        }
+    }
+}
+
+/// `live.transcript`: running transcript of one side; `is_final` absent
+/// or false means more text for this turn is coming.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    pub role: Speaker,
+    pub text: String,
+    #[serde(rename = "final", default, skip_serializing_if = "Option::is_none")]
+    pub is_final: Option<bool>,
+}
+
+/// `live.activity`: who is speaking now. `interrupted: true` on the
+/// agent means the user barged in and the agent stopped mid-turn.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveActivity {
+    pub who: Speaker,
+    pub active: bool,
+    #[serde(default)]
+    pub interrupted: Option<bool>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
     pub task_id: Value,
@@ -441,6 +515,9 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
     Other(String),
 }
 
@@ -469,6 +546,9 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -527,5 +607,54 @@ mod tests {
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
         );
+    }
+
+    #[test]
+    fn live_events_parse_and_live_start_encodes() {
+        let state = BrainEvent::parse(
+            r#"{"type":"live.state","data":{"on":true,"provider":"fake-live","fps":1,"audio_rate":24000}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            state,
+            BrainEvent::LiveState(LiveState {
+                on: true,
+                provider: Some("fake-live".into()),
+                fps: Some(1.0),
+                audio_rate: Some(24000),
+                error: None,
+            })
+        );
+        let refused = BrainEvent::parse(
+            r#"{"type":"live.state","data":{"on":false,"provider":"gemini-live:x","error":"no key"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(refused, BrainEvent::LiveState(s) if !s.on && s.error.is_some()));
+        let tr = BrainEvent::parse(r#"{"type":"live.transcript","data":{"role":"agent","text":"hi","final":false}}"#)
+            .unwrap();
+        assert_eq!(
+            tr,
+            BrainEvent::LiveTranscript(LiveTranscript {
+                role: Speaker::Agent,
+                text: "hi".into(),
+                is_final: Some(false),
+            })
+        );
+        let act =
+            BrainEvent::parse(r#"{"type":"live.activity","data":{"who":"agent","active":false,"interrupted":true}}"#)
+                .unwrap();
+        assert!(matches!(act, BrainEvent::LiveActivity(a) if a.interrupted == Some(true)));
+        // live.start with neither field is `{}`; speak is opt-in.
+        assert_eq!(serde_json::to_string(&LiveStart::default()).unwrap(), "{}");
+        let start = LiveStart {
+            provider: Some("gemini-live:gemini-live-1".into()),
+            speak: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_value(&start).unwrap(),
+            serde_json::json!({"provider": "gemini-live:gemini-live-1", "speak": true})
+        );
+        assert_eq!(serde_json::to_string(&Empty {}).unwrap(), "{}");
+        assert!(LIVE_CAPABILITIES.contains(&"live") && LIVE_CAPABILITIES.contains(&"voice.out"));
     }
 }

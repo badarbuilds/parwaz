@@ -30,9 +30,16 @@
 //! - Fast path: Lane H open/focus/minimize/maximize/restore (named
 //!   and foreground) + open_url, with the window centre as the buddy
 //!   flight target.
+//! - Live mode (0.1.3): `GuiCommand::LiveStart/LiveStop/LiveInterrupt/
+//!   LiveAudioIn` drive core's live API; brain `live.state/transcript/
+//!   activity` and agent voice return as `SessionEvent::LiveStatus/
+//!   LiveTranscript/LiveActivity/LiveAudioOut`. Frames pace adaptively
+//!   ([`live::FramePacer`]: ~2 fps capture talking, ~0.2 fps idle,
+//!   change-only plus heartbeat; brain paces the provider to <=1 fps);
+//!   Private scope masking is core capture plan.
+//!   Contract: `~/workspace/parwaz/LIVE-CONTRACT.md`.
 //! - Still missing: brain-planned `open "app"` commands (core refuses
-//!   them in acting modes; the fast path covers "open Chrome"), and
-//!   client `send_audio` (voice arrives as transcript text only).
+//!   them in acting modes; the fast path covers "open Chrome").
 //!
 //! # Logging (host forwarding contract)
 //!
@@ -68,6 +75,7 @@
 
 pub mod engine;
 pub mod fastpath;
+pub mod live;
 pub mod voice;
 
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -143,12 +151,37 @@ pub enum GuiCommand {
     /// New settings (provider/STT/keys/confirm/fast-path). Applies to
     /// the next task; a provider/env change respawns the brain.
     SettingsSnapshot(SettingsSnapshot),
+    /// Start Live mode: continuous mic + screen to the live model,
+    /// spoken replies if `speak`. Mode/consent/target rules are the
+    /// same as `StartTask` (Drive asks drive consent, Background
+    /// needs `target_app` and masks frames to it). `provider: None`
+    /// uses the brain's configured live provider — then recipient
+    /// consent asks every time, because the client cannot name who
+    /// receives the mic/screen; pass the spec Settings configured so
+    /// consent can name the company and be remembered. One Live
+    /// session at a time; tasks cannot run during Live.
+    LiveStart {
+        session_id: String,
+        mode: Mode,
+        drive_consent: bool,
+        target_app: Option<String>,
+        provider: Option<String>,
+        speak: bool,
+    },
+    /// End Live mode (also what StopTask does during Live).
+    LiveStop,
+    /// Barge in: cancel the running Live action batch and silence the
+    /// agent voice until its next turn. Live stays on.
+    LiveInterrupt,
+    /// One microphone chunk, PCM16 mono 24 kHz (20-100 ms). Dropped
+    /// unless Live is on; never buffered for later.
+    LiveAudioIn { pcm: Vec<u8> },
     /// End the session thread: release held input, stop our brain.
     Shutdown,
 }
 
 /// Events the session thread sends back to the GUI shell.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
     Status {
         state: SessionState,
@@ -212,6 +245,89 @@ pub enum SessionEvent {
         task_id: Option<String>,
         reason: String,
     },
+    /// Live state changed (deduplicated). `Failed` carries the brain's
+    /// refusal reason in `error`; `Off` is a clean end. `provider` is
+    /// the spec the brain reported, `fps` its frame cap.
+    LiveStatus {
+        session_id: String,
+        state: LiveState,
+        provider: Option<String>,
+        fps: Option<f64>,
+        audio_rate: Option<u32>,
+        error: Option<String>,
+    },
+    /// Live transcript for one side; `text` is cumulative for the turn
+    /// (replace the bubble, do not append), `is_final` ends the turn.
+    /// Never logged.
+    LiveTranscript {
+        session_id: String,
+        role: LiveRole,
+        text: String,
+        is_final: bool,
+    },
+    /// Who is speaking now; `interrupted` = the user barged in and the
+    /// agent stopped mid-turn (host should flush playback).
+    LiveActivity {
+        session_id: String,
+        who: LiveRole,
+        active: bool,
+        interrupted: bool,
+    },
+    /// Agent voice chunk, PCM16 mono at `sample_rate`. Play in order;
+    /// drop queued audio on `LiveActivity{interrupted: true}` or
+    /// `LiveStatus` Off/Failed.
+    LiveAudioOut {
+        session_id: String,
+        pcm: Vec<u8>,
+        sample_rate: u32,
+    },
+}
+
+/// Which side of a Live conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveRole {
+    User,
+    Agent,
+}
+
+impl LiveRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LiveRole::User => "user",
+            LiveRole::Agent => "agent",
+        }
+    }
+}
+
+/// GUI-facing Live state for the buddy/status pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveState {
+    /// Consent/brain/live.start in flight.
+    Starting,
+    /// On, nobody speaking.
+    Listening,
+    UserSpeaking,
+    AgentSpeaking,
+    /// live.stop sent, waiting for the brain to confirm.
+    Stopping,
+    /// Clean end (user stop, Esc-twice, brain ended it).
+    Off,
+    /// Refused or failed; see `LiveStatus.error`.
+    Failed,
+}
+
+impl LiveState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LiveState::Starting => "starting",
+            LiveState::Listening => "listening",
+            LiveState::UserSpeaking => "user_speaking",
+            LiveState::AgentSpeaking => "agent_speaking",
+            LiveState::Stopping => "stopping",
+            LiveState::Off => "off",
+            LiveState::Failed => "failed",
+        }
+    }
 }
 
 /// Coarse session lifecycle state for the status pill / buddy.
@@ -220,6 +336,7 @@ pub enum SessionState {
     Idle,
     Starting,
     Running { task_id: String },
+    Live { session_id: String },
     Stopping,
     Stopped,
     Failed { reason: String },
@@ -548,6 +665,7 @@ fn stub_loop(
     let _ = event_tx.send(SessionEvent::Status {
         state: SessionState::Idle,
     });
+    let mut stub_live_id: Option<String> = None;
     loop {
         while let Ok((request_id, accepted)) = consent_rx.try_recv() {
             let _ = event_tx.send(log_line(
@@ -607,6 +725,30 @@ fn stub_loop(
                     "settings snapshot received (stub)",
                 ));
             }
+            GuiCommand::LiveStart { session_id, .. } => {
+                stub_live_id = Some(session_id.clone());
+                let _ = event_tx.send(SessionEvent::LiveStatus {
+                    session_id,
+                    state: LiveState::Failed,
+                    provider: None,
+                    fps: None,
+                    audio_rate: None,
+                    error: Some("stub session: no brain or backends in this build".into()),
+                });
+            }
+            GuiCommand::LiveStop | GuiCommand::LiveInterrupt => {
+                if let Some(session_id) = stub_live_id.take() {
+                    let _ = event_tx.send(SessionEvent::LiveStatus {
+                        session_id,
+                        state: LiveState::Off,
+                        provider: None,
+                        fps: None,
+                        audio_rate: None,
+                        error: None,
+                    });
+                }
+            }
+            GuiCommand::LiveAudioIn { .. } => {} // dropped: Live is never on in the stub
             GuiCommand::ConsentAnswer { .. } | GuiCommand::ConfirmationAnswer { .. } => {
                 unreachable!("handle routes answers to dedicated channels")
             }

@@ -29,15 +29,28 @@
 //                 parwaz://buddy-deactivated {active:false, source}
 //                 parwaz://buddy-active-changed {active, source}
 //   window event  parwaz:buddy-active (CustomEvent, same detail)
-// Voice (all-phases integration): activating the buddy starts real mic
-// capture in this window (voice.ts); a second click, ~1.6s of silence,
-// or the 30s cap stops it, the audio goes to invoke('transcribe_audio')
-// and the transcript is submitted as start_task {source:'voice'}.
-// States are honest: Listening -> Transcribing -> Working/Done, and mic
-// permission / transcription failures say so in the bubble with the
-// typed fallback (right-click). Session events ('parwaz://session')
-// drive the buddy pose/pill/bubble; consent/confirmation requests open
-// the main window where the card lives. No big window for voice itself.
+// Live mode (0.1.3, ui/LIVE-CONTRACT.md): with Live on in Settings >
+// Voice / Live (the default), a buddy click toggles a continuous Live
+// session — start_live_session / stop_live_session — with NO big
+// screen. The buddy shows a LIVE badge and a pill naming the phase
+// (Connecting / Listening / Thinking / Acting / Speaking / Waiting),
+// driven by host 'parwaz://live' events. Click again or Esc twice
+// stops; right-click / Ctrl+Space still opens the typed command bar.
+// Turning Live off in Settings stops a running session. If the host
+// has no Live commands yet, the bubble says so plainly — Live is never
+// faked in the installed app (browser preview runs a labelled
+// simulation so the indicators can be checked).
+//
+// Voice fallback (Live off in Settings): activating the buddy starts
+// real mic capture in this window (voice.ts); a second click, ~1.6s of
+// silence, or the 30s cap stops it, the audio goes to
+// invoke('transcribe_audio') and the transcript is submitted as
+// start_task {source:'voice'}. States are honest: Listening ->
+// Transcribing -> Working/Done, and failures say so in the bubble with
+// the typed fallback (right-click). Session events
+// ('parwaz://session') drive the buddy pose/pill/bubble (inside Live
+// they move the Live phase, never end the session); consent /
+// confirmation requests open the main window where the card lives.
 //
 // Geometry contract (keep in sync with buddy.css + lib.rs): buddy 88x88
 // logical px, centred horizontally, bottom edge 36px above the window
@@ -54,6 +67,11 @@ import {
   installSessionListener, newTaskId, stopTask as stopHostTask, submitTask,
   transcribeAudio, type SessionEventUi,
 } from '../session';
+import {
+  LIVE_ACTIVE_WINDOW_EVENT, getLiveState, installLiveListener, isLiveActivePhase,
+  liveProvider, startLiveSession, stopLiveSession,
+  type LiveEventUi, type LivePhase,
+} from '../live';
 import { loadSettings } from '../store';
 import { VoiceError, blobToBase64, startVoiceCapture, type VoiceCapture } from '../voice';
 import { h } from './shared';
@@ -129,6 +147,205 @@ export function renderCompanion(root: HTMLElement): void {
       );
     });
   };
+
+  // ---- Live mode: buddy click toggles the session, no big screen -------
+  let liveActive = false;
+  let livePhase: LivePhase = 'off';
+  let livePreviewTimers: number[] = [];
+  let liveSettleTimer: number | undefined;
+
+  const clearLivePreview = (): void => {
+    for (const id of livePreviewTimers) window.clearTimeout(id);
+    livePreviewTimers = [];
+  };
+
+  /** One place that paints a Live phase: badge + pill + pose on the
+   *  buddy, dataset for QC, and the shared active flag (set_buddy_active
+   *  + parwaz:buddy-active) kept in step for older host lanes. */
+  const applyLivePhase = (phase: LivePhase, source: string, label?: string): void => {
+    livePhase = phase;
+    const nowActive = isLiveActivePhase(phase);
+    view.dataset.live = String(nowActive);
+    view.dataset.livePhase = phase;
+    buddy.setLivePhase(phase, label);
+    if (nowActive !== liveActive) {
+      liveActive = nowActive;
+      window.dispatchEvent(
+        new CustomEvent(LIVE_ACTIVE_WINDOW_EVENT, { detail: { active: liveActive, source } }),
+      );
+    }
+    if (nowActive !== active) setActiveUi(nowActive, source);
+  };
+
+  /** Error/stopped pill shows briefly, then the buddy settles to idle. */
+  const settleLiveOff = (phase: 'error' | 'stopped', source: string, label?: string): void => {
+    applyLivePhase(phase, source, label);
+    window.clearTimeout(liveSettleTimer);
+    liveSettleTimer = window.setTimeout(() => {
+      if (livePhase === phase && !liveActive) applyLivePhase('off', source);
+    }, 3200);
+  };
+
+  const startLivePreview = (source: string): void => {
+    // Browser preview only (no host): labelled simulation so the LIVE
+    // badge and Listening/Thinking/Speaking indicators can be checked.
+    // Nothing is recorded or streamed here.
+    applyLivePhase('listening', source, 'Live · Listening (preview)');
+    buddy.say('Live preview (simulated) — nothing is streaming. Click me to stop.', 4200);
+    const cycle = (): void => {
+      if (!liveActive) return;
+      livePreviewTimers.push(window.setTimeout(() => {
+        if (!liveActive) return;
+        applyLivePhase('thinking', source, 'Live · Thinking (preview)');
+        livePreviewTimers.push(window.setTimeout(() => {
+          if (!liveActive) return;
+          applyLivePhase('speaking', source, 'Live · Speaking (preview)');
+          buddy.say('This is how Live will look and sound. Click me to stop.', 3600);
+          livePreviewTimers.push(window.setTimeout(() => {
+            if (!liveActive) return;
+            applyLivePhase('listening', source, 'Live · Listening (preview)');
+            cycle();
+          }, 3800));
+        }, 2200));
+      }, 5200));
+    };
+    cycle();
+  };
+
+  const startLive = async (source: string): Promise<void> => {
+    const settings = loadSettings();
+    const provider = liveProvider(settings.liveProvider);
+    // Same-frame feedback: badge + Connecting pill before any await.
+    window.clearTimeout(liveSettleTimer);
+    applyLivePhase('connecting', source);
+    buddy.say(
+      `Live on — your voice and screen stream to ${provider.company} until you click me again or press Esc twice.`,
+      4600,
+    );
+    const r = await startLiveSession(settings, source);
+    if (!liveActive && livePhase !== 'connecting') return; // stopped meanwhile
+    if (r.ok) {
+      // Host accepted. Its 'parwaz://live' state events own the phase
+      // from here; the returned state (if any) paints immediately.
+      if (r.state && r.state.phase !== 'off') applyLivePhase(r.state.phase, source);
+      else applyLivePhase('listening', source);
+      return;
+    }
+    if (r.missing && !inTauri()) {
+      startLivePreview(source);
+      return;
+    }
+    settleLiveOff('error', 'live-start-failed');
+    buddy.say(
+      r.missing
+        ? 'Live is not available in this build yet. Right-click me to type instead.'
+        : `Live could not start: ${r.error ?? 'unknown error'} Right-click me to type instead.`,
+      5200,
+    );
+  };
+
+  const stopLive = async (source: string): Promise<void> => {
+    clearLivePreview();
+    settleLiveOff('stopped', source);
+    buddy.say(
+      source === 'esc-twice'
+        ? 'Live stopped. Click me to start again.'
+        : 'Live off — nothing is streaming. Click me to start again.',
+      3000,
+    );
+    const r = await stopLiveSession(source);
+    if (!r.ok && inTauri() && !r.missing) {
+      // The session may still be up host-side; say so, never claim off.
+      settleLiveOff('error', 'live-stop-failed');
+      buddy.say(
+        'I asked Live to stop but could not confirm it. Press Esc twice to stop everything.',
+        5200,
+      );
+    }
+  };
+
+  const onLiveEvent = (e: LiveEventUi): void => {
+    switch (e.kind) {
+      case 'state':
+        if (e.phase === 'off' || e.phase === 'stopped') {
+          clearLivePreview();
+          settleLiveOff('stopped', 'live-event');
+        } else if (e.phase === 'error') {
+          clearLivePreview();
+          settleLiveOff('error', 'live-event', e.label);
+        } else {
+          applyLivePhase(e.phase, 'live-event', e.label);
+        }
+        break;
+      case 'transcript':
+        if (e.role === 'user') {
+          if (e.final) buddy.say(`You said: ${e.text}`, 3600);
+          if (liveActive) applyLivePhase('thinking', 'live-event');
+        } else {
+          if (liveActive) applyLivePhase('speaking', 'live-event');
+          buddy.say(e.text, 4600);
+        }
+        break;
+      case 'say':
+        if (liveActive) applyLivePhase('speaking', 'live-event');
+        buddy.say(e.text, 4600);
+        break;
+      case 'action':
+        if (liveActive) applyLivePhase('acting', 'live-event');
+        buddy.say(e.label, 3600);
+        break;
+      case 'error':
+        clearLivePreview();
+        settleLiveOff('error', 'live-error');
+        buddy.say(e.message, 5200);
+        break;
+      case 'stopped':
+        clearLivePreview();
+        settleLiveOff('stopped', e.reason);
+        buddy.say(
+          e.message
+            ?? (e.reason === 'esc-twice'
+              ? 'Live stopped. Click me to start again.'
+              : 'Live off — nothing is streaming. Click me to start again.'),
+          3400,
+        );
+        break;
+      default:
+        break;
+    }
+  };
+  installLiveListener(onLiveEvent);
+
+  // A session may already be up (companion window reloaded): adopt it.
+  void getLiveState().then((r) => {
+    if (r.ok && r.state?.active) {
+      applyLivePhase(r.state.phase, 'live-state');
+      buddy.say('Live is on. Click me to stop, or just talk.', 3800);
+    }
+  });
+
+  // Turning Live off in Settings stops a running session at once.
+  window.addEventListener('storage', (e) => {
+    if (e.key !== 'parwaz.settings.v1' || !liveActive) return;
+    try {
+      const next = JSON.parse(e.newValue ?? '{}') as { liveEnabled?: boolean };
+      if (next.liveEnabled === false) void stopLive('settings-off');
+    } catch { /* ignore malformed writes */ }
+  });
+
+  // Esc twice stops Live (host owns the global shortcut; this covers
+  // the moments this window actually receives keys).
+  let lastEscAt = 0;
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !liveActive) return;
+    const now = Date.now();
+    if (now - lastEscAt < 650) {
+      lastEscAt = 0;
+      void stopLive('esc-twice');
+    } else {
+      lastEscAt = now;
+    }
+  });
 
   const voiceFailed = (e: unknown): void => {
     voiceBusy = false;
@@ -236,13 +453,18 @@ export function renderCompanion(root: HTMLElement): void {
   };
 
   const setActive = (next: boolean, source: string): void => {
-    if (next === active && !capture) return;
     if (next) {
+      if (liveActive || capture) return;
       if (voiceBusy) {
         buddy.say('One moment — still working on that.', 2200);
         return;
       }
-      void startListening(source);
+      // Live on (default): click toggles the Live session. Live off:
+      // the one-shot voice fallback, exactly as before.
+      if (loadSettings().liveEnabled) void startLive(source);
+      else void startListening(source);
+    } else if (liveActive) {
+      void stopLive(source);
     } else if (capture) {
       void stopListening();
     } else {
@@ -256,7 +478,10 @@ export function renderCompanion(root: HTMLElement): void {
     const now = Date.now();
     if (now - lastToggleAt < TOGGLE_DEDUPE_MS) return;
     lastToggleAt = now;
-    setActive(!active, source);
+    // A click while Live is up always stops Live (even mid-action);
+    // a click while one-shot capture is up sends it (stopListening).
+    if (liveActive) void stopLive(source);
+    else setActive(!active, source);
   };
   const openCommandBar = (): void => {
     void invoke('activate_command_bar', { source: 'buddy-right-click' }).then((ok) => {
@@ -408,12 +633,22 @@ export function renderCompanion(root: HTMLElement): void {
   // ---- State / speech seam (Phase 1 brain events) ------------------------
   window.addEventListener('parwaz:state', (e) => {
     const detail = (e as CustomEvent<{ state: BuddyState; label?: string }>).detail;
-    if (detail?.state) {
-      buddy.setState(detail.state, detail.label);
-      if (detail.state === 'idle') active = false;
-      if (detail.state === 'listening') active = true;
-      view.dataset.active = String(active);
+    if (!detail?.state) return;
+    if (liveActive) {
+      // Inside Live, pose requests move the Live phase; 'idle'/'done'
+      // never end the session (only click / Esc twice / host stopped).
+      const phase: Partial<Record<BuddyState, LivePhase>> = {
+        listening: 'listening', thinking: 'thinking',
+        acting: 'acting', speaking: 'speaking', waiting: 'waiting',
+      };
+      const next = phase[detail.state];
+      if (next) applyLivePhase(next, 'parwaz:state', detail.label);
+      return;
     }
+    buddy.setState(detail.state, detail.label);
+    if (detail.state === 'idle') active = false;
+    if (detail.state === 'listening') active = true;
+    view.dataset.active = String(active);
   });
   // Phase 1 / other surfaces can drive activation without a click.
   window.addEventListener('parwaz:activate', (e) => {
@@ -430,18 +665,32 @@ export function renderCompanion(root: HTMLElement): void {
     switch (e.kind) {
       case 'step':
         if (!runningTaskId || !e.taskId || e.taskId === runningTaskId) {
-          buddy.setState('acting', e.text.length > 34 ? 'Working' : e.text);
+          if (liveActive) {
+            applyLivePhase('acting', 'session-event');
+            buddy.say(e.text, 3600);
+          } else {
+            buddy.setState('acting', e.text.length > 34 ? 'Working' : e.text);
+          }
         }
         break;
       case 'label':
-        buddy.setState('acting', e.label);
+        if (liveActive) {
+          applyLivePhase('acting', 'session-event');
+          buddy.say(e.label, 3600);
+        } else {
+          buddy.setState('acting', e.label);
+        }
         break;
       case 'say':
-        if (e.text) buddy.say(e.text, 4200);
+        if (e.text) {
+          if (liveActive) applyLivePhase('speaking', 'session-event');
+          buddy.say(e.text, 4200);
+        }
         break;
       case 'consent-request':
       case 'confirmation-request':
-        buddy.setState('waiting', 'Waiting for you');
+        if (liveActive) applyLivePhase('waiting', 'session-event');
+        else buddy.setState('waiting', 'Waiting for you');
         buddy.say('I need your OK first — check the Parwaz window.', 4200);
         void showWindow('main');
         break;
@@ -451,9 +700,12 @@ export function renderCompanion(root: HTMLElement): void {
           runningTaskId = null;
           runningHistoryId = null;
           voiceBusy = false;
-          setActiveUi(false, 'task-done');
+          if (!liveActive) setActiveUi(false, 'task-done');
         }
-        buddy.setState('done', 'Done');
+        // Inside Live a finished action returns to Listening — the
+        // session (and the stream) continues until the user stops it.
+        if (liveActive) applyLivePhase('listening', 'session-event');
+        else buddy.setState('done', 'Done');
         if (e.summary) buddy.say(e.summary, 4200);
         break;
       case 'task-failed':
@@ -462,9 +714,10 @@ export function renderCompanion(root: HTMLElement): void {
           runningTaskId = null;
           runningHistoryId = null;
           voiceBusy = false;
-          setActiveUi(false, 'task-failed');
+          if (!liveActive) setActiveUi(false, 'task-failed');
         }
-        buddy.setState('error', 'Something went wrong');
+        if (liveActive) applyLivePhase('listening', 'session-event');
+        else buddy.setState('error', 'Something went wrong');
         if (e.reason) buddy.say(e.reason, 4600);
         break;
       case 'status':
@@ -478,8 +731,12 @@ export function renderCompanion(root: HTMLElement): void {
           runningTaskId = null;
           runningHistoryId = null;
           voiceBusy = false;
-          setActiveUi(false, 'session-status');
-          buddy.setState(e.state === 'failed' ? 'error' : 'stopped');
+          if (liveActive) {
+            applyLivePhase('listening', 'session-event');
+          } else {
+            setActiveUi(false, 'session-status');
+            buddy.setState(e.state === 'failed' ? 'error' : 'stopped');
+          }
         }
         break;
       default:
@@ -489,6 +746,12 @@ export function renderCompanion(root: HTMLElement): void {
   installSessionListener(onSessionEvent);
 
   window.setTimeout(() => {
-    if (!active) buddy.say(`Hi, I am ${buddy.name}! Click me and talk — drag me anywhere.`, 3800);
+    if (active) return;
+    buddy.say(
+      loadSettings().liveEnabled
+        ? `Hi, I am ${buddy.name}! Click me to start Live and talk — right-click to type, drag me anywhere.`
+        : `Hi, I am ${buddy.name}! Click me and talk — drag me anywhere.`,
+      4200,
+    );
   }, 900);
 }

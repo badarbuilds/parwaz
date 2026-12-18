@@ -7,6 +7,9 @@
 
 export type Mode = 'dry-run' | 'background' | 'drive' | 'guide';
 export type Theme = 'light' | 'dark';
+/** Live provider ids (live.ts LIVE_PROVIDERS). Kept as a plain string
+ *  union here so store.ts stays dependency-free; live.ts owns labels. */
+export type LiveProviderId = 'gemini-live' | 'openai-realtime';
 
 export const MODES: { id: Mode; label: string; desc: string }[] = [
   { id: 'dry-run', label: 'Dry-run', desc: 'Plans the steps and shows where it would act. Clicks nothing.' },
@@ -53,6 +56,17 @@ export interface Settings {
   providerAccountId: string;
   /** Advanced base-URL override for the selected provider. '' = catalog. */
   baseUrl: string;
+  /** Live mode (0.1.3): click the buddy to start/stop a continuous
+   *  voice + screen session. On by default, but a session only ever
+   *  starts on an explicit click — never on launch. Off = buddy click
+   *  falls back to one-shot voice (record, transcribe, run). */
+  liveEnabled: boolean;
+  /** Which company Live streams to. Gemini Live is the default. */
+  liveProvider: LiveProviderId;
+  /** Per-provider Live model override; ''/absent = provider default. */
+  liveModels: Partial<Record<LiveProviderId, string>>;
+  /** Microphone for Live; '' = system default microphone. */
+  liveMicDeviceId: string;
   // Deprecated: Phase 0 persisted this and the UI claimed the key was saved.
   // It never was (session memory only). Kept so old stores parse; always
   // cleared on load/save. Phase 1: keys live in Windows Credential Manager.
@@ -89,6 +103,10 @@ const DEFAULTS: Settings = {
   tts: 'off',
   providerAccountId: '',
   baseUrl: '',
+  liveEnabled: true,
+  liveProvider: 'gemini-live',
+  liveModels: {},
+  liveMicDeviceId: '',
   keySavedFor: [],
 };
 
@@ -115,6 +133,14 @@ export function loadSettings(): Settings {
     settings.fallbackConsent = {};
   }
   if (typeof settings.tts !== 'string' || !settings.tts) settings.tts = 'off';
+  if (typeof settings.liveEnabled !== 'boolean') settings.liveEnabled = true;
+  if (settings.liveProvider !== 'openai-realtime') settings.liveProvider = 'gemini-live';
+  if (!settings.liveModels || typeof settings.liveModels !== 'object') settings.liveModels = {};
+  for (const id of ['gemini-live', 'openai-realtime'] as const) {
+    const m = settings.liveModels[id];
+    if (typeof m !== 'string') delete settings.liveModels[id];
+  }
+  if (typeof settings.liveMicDeviceId !== 'string') settings.liveMicDeviceId = '';
   settings.spokenReplies = settings.tts !== 'off';
   applyTheme(settings.theme);
   return settings;

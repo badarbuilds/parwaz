@@ -36,6 +36,10 @@ pub struct ClientConfig {
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
     pub owner_token: Option<String>,
+    /// Declare the `live` + `voice.out` capabilities in session.create.
+    /// Only a client that can stream mic audio and play agent voice
+    /// (the Parwaz session engine) sets this; default off.
+    pub declare_live: bool,
 }
 
 impl ClientConfig {
@@ -48,6 +52,7 @@ impl ClientConfig {
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
+            declare_live: false,
         }
     }
 }
@@ -117,6 +122,35 @@ impl PendingConfirm {
     }
 }
 
+/// Where a Live session stands, client side. `Starting` until the brain
+/// answers `live.state`; microphone audio is sent only in `On` (audio
+/// sent while Live is off would land in the brain's push-to-talk buffer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LivePhase {
+    #[default]
+    Off,
+    Starting,
+    On,
+    Stopping,
+}
+
+/// What one `capture_once_if_changed` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    Sent,
+    /// Pixels, region and window count identical to the last frame sent.
+    Unchanged,
+    /// Scope/guard refused (Private target gone, stopped, guard tripped).
+    NoFrame,
+}
+
+/// Largest microphone chunk accepted in one `send_audio` (1 s of PCM16
+/// 24 kHz mono). Hosts send 20-100 ms chunks; anything bigger is a bug.
+pub const MAX_AUDIO_CHUNK_BYTES: usize = 24_000 * 2;
+/// Agent-voice backlog kept for `take_voice_out`; older audio is dropped
+/// past this (about 5 s) rather than played late.
+pub const MAX_VOICE_OUT_BYTES: usize = 24_000 * 2 * 5;
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -185,6 +219,19 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    live_phase: LivePhase,
+    live_provider: Option<String>,
+    live_fps: Option<f64>,
+    live_audio_rate: Option<u32>,
+    audio_seq: u32,
+    /// Agent voice (media kind 3) waiting for `take_voice_out`.
+    voice_out: VecDeque<Vec<u8>>,
+    voice_out_bytes: usize,
+    /// Chunks dropped because the voice backlog overflowed.
+    pub voice_out_dropped: u64,
+    /// Last frame actually sent, for change detection:
+    /// (jpeg, region, size, window count).
+    last_sent_frame: Option<(Vec<u8>, [f64; 4], [u32; 2], Option<u32>)>,
 }
 
 impl<T: Transport> Client<T> {
@@ -215,6 +262,15 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            live_phase: LivePhase::Off,
+            live_provider: None,
+            live_fps: None,
+            live_audio_rate: None,
+            audio_seq: 0,
+            voice_out: VecDeque::new(),
+            voice_out_bytes: 0,
+            voice_out_dropped: 0,
+            last_sent_frame: None,
         }
     }
 
@@ -249,6 +305,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.declare_live {
+            capabilities.extend(LIVE_CAPABILITIES.iter().map(|c| c.to_string()));
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -327,8 +386,21 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        Ok(self.capture_frame(true)? == CaptureOutcome::Sent)
+    }
+
+    /// Like `capture_once`, but an identical frame (same JPEG, region,
+    /// size and Private window count as the last one sent) is not resent
+    /// unless `force`. The grab and the Private frame guard still run, so
+    /// a target that exited trips the guard on schedule. Live mode paces
+    /// captures with this; the brain change-gates again before the model.
+    pub fn capture_once_if_changed(&mut self, force: bool) -> Result<CaptureOutcome, String> {
+        self.capture_frame(force)
+    }
+
+    fn capture_frame(&mut self, force: bool) -> Result<CaptureOutcome, String> {
         if self.stopped || self.guard.tripped().is_some() {
-            return Ok(false);
+            return Ok(CaptureOutcome::NoFrame);
         }
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
@@ -340,7 +412,7 @@ impl<T: Transport> Client<T> {
             Ok(p) => p,
             Err(why) => {
                 self.log.push(format!("no frame: {why:?}"));
-                return Ok(false);
+                return Ok(CaptureOutcome::NoFrame);
             }
         };
         // Commands run in this same loop, so every input acknowledged so far
@@ -350,11 +422,21 @@ impl<T: Transport> Client<T> {
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
-            return Ok(false);
+            return Ok(CaptureOutcome::NoFrame);
+        }
+        let size = [frame.width, frame.height];
+        if !force
+            && self
+                .last_sent_frame
+                .as_ref()
+                .is_some_and(|(jpeg, region, last_size, windows)| {
+                    *jpeg == frame.jpeg && *region == plan.region && *last_size == size && *windows == plan.windows
+                })
+        {
+            return Ok(CaptureOutcome::Unchanged);
         }
         self.seq += 1;
         let seq = self.seq;
-        let size = [frame.width, frame.height];
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
         let private = plan.keep.is_some();
@@ -380,10 +462,11 @@ impl<T: Transport> Client<T> {
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
         }
+        self.last_sent_frame = Some((frame.jpeg.clone(), plan.region, size, plan.windows));
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
         }
-        Ok(true)
+        Ok(CaptureOutcome::Sent)
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
@@ -445,7 +528,10 @@ impl<T: Transport> Client<T> {
                 self.expire_pending_confirms()?;
                 return self.run_queue().map(|_| None);
             }
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(bytes)) => {
+                self.on_media(&bytes);
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -497,7 +583,27 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::LiveState(state) => {
+                if state.on {
+                    self.live_phase = LivePhase::On;
+                    self.live_provider = state.provider.clone();
+                    self.live_fps = state.fps;
+                    self.live_audio_rate = state.audio_rate;
+                } else {
+                    self.live_phase = LivePhase::Off;
+                    self.live_fps = None;
+                    // Voice queued for a Live session that just ended is stale.
+                    self.voice_out.clear();
+                    self.voice_out_bytes = 0;
+                    if let Some(error) = &state.error {
+                        self.log.push(format!("live off: {error}"));
+                    }
+                }
+            }
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::LiveActivity(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -572,8 +678,9 @@ impl<T: Transport> Client<T> {
     /// call this, so a session loop only needs it directly if it waits
     /// somewhere else; calling it extra times is harmless.
     pub fn expire_pending_confirms(&mut self) -> Result<usize, String> {
-        let (expired, kept): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.pending_confirms).into_iter().partition(|p| p.expired());
+        let (expired, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_confirms)
+            .into_iter()
+            .partition(|p| p.expired());
         self.pending_confirms = kept;
         let mut first_error = None;
         for pending in &expired {
@@ -716,6 +823,118 @@ impl<T: Transport> Client<T> {
                 Err(e)
             }
         }
+    }
+
+    // ---- Live mode ------------------------------------------------
+
+    pub fn live_phase(&self) -> LivePhase {
+        self.live_phase
+    }
+
+    /// Provider spec the brain reported in `live.state`, once on.
+    pub fn live_provider(&self) -> Option<&str> {
+        self.live_provider.as_deref()
+    }
+
+    /// Frame cap the brain reported in `live.state`, once on.
+    pub fn live_fps(&self) -> Option<f64> {
+        self.live_fps
+    }
+
+    /// PCM16 rate for audio both ways (24000 unless the brain said else).
+    pub fn live_audio_rate(&self) -> u32 {
+        self.live_audio_rate.unwrap_or(24_000)
+    }
+
+    /// Send `live.start`. The brain answers `live.state` (on, or off with
+    /// the refusal reason); until then the phase is `Starting` and
+    /// `send_audio` refuses. `provider: None` = the brain's configured
+    /// live provider; `speak` opts into spoken replies.
+    pub fn live_start(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        if self.stopped {
+            return Err("stopped by the user".into());
+        }
+        if self.live_phase != LivePhase::Off {
+            return Err(format!("live is already {:?}", self.live_phase));
+        }
+        self.send(
+            ev::LIVE_START,
+            &LiveStart {
+                provider: provider.map(str::to_string),
+                speak: Some(speak),
+            },
+        )?;
+        self.live_phase = LivePhase::Starting;
+        Ok(())
+    }
+
+    /// Send `live.stop`; idempotent when already off. The brain confirms
+    /// with `live.state on=false`; the phase is `Stopping` until then.
+    /// A transport failure settles the phase to `Off` and reports it.
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        if self.live_phase == LivePhase::Off {
+            return Ok(());
+        }
+        let result = self.send(ev::LIVE_STOP, &Empty {});
+        self.live_phase = if result.is_ok() {
+            LivePhase::Stopping
+        } else {
+            LivePhase::Off
+        };
+        result
+    }
+
+    /// One microphone chunk: PCM16 mono at `live_audio_rate`, media
+    /// kind 2. Refused unless Live is `On` — audio sent while Live is
+    /// off would be buffered by the brain as push-to-talk.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if self.live_phase != LivePhase::On {
+            return Err(format!("live is not on ({:?})", self.live_phase));
+        }
+        if pcm.is_empty() || pcm.len() % 2 != 0 {
+            return Err("audio chunk must be non-empty PCM16".into());
+        }
+        if pcm.len() > MAX_AUDIO_CHUNK_BYTES {
+            return Err("audio chunk too large".into());
+        }
+        self.audio_seq += 1;
+        let seq = self.audio_seq;
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, pcm))
+    }
+
+    /// Drain agent-voice chunks (PCM16 mono at `live_audio_rate`)
+    /// received since the last call, oldest first.
+    pub fn take_voice_out(&mut self) -> Vec<Vec<u8>> {
+        self.voice_out_bytes = 0;
+        self.voice_out.drain(..).collect()
+    }
+
+    fn on_media(&mut self, bytes: &[u8]) {
+        let Ok((kind, _ts, _seq, payload)) = media::decode(bytes) else {
+            self.log.push("dropped a malformed media frame".into());
+            return;
+        };
+        if kind != MediaKind::VoiceOut || payload.is_empty() || payload.len() % 2 != 0 {
+            return; // only agent voice comes brain -> client
+        }
+        self.voice_out_bytes += payload.len();
+        self.voice_out.push_back(payload.to_vec());
+        while self.voice_out_bytes > MAX_VOICE_OUT_BYTES {
+            let Some(old) = self.voice_out.pop_front() else {
+                break;
+            };
+            self.voice_out_bytes -= old.len();
+            self.voice_out_dropped += 1;
+        }
+    }
+
+    /// Interrupt what Live/the task is doing without ending Live: deny
+    /// parked confirmations, release held input, NACK the queue. The
+    /// brain cancels the running Live tool batch on the NACK; Live
+    /// itself stays on (only Esc-twice / `live_stop` end it).
+    pub fn interrupt_by_user(&mut self) -> Result<(), String> {
+        self.interrupt(NackScope::UserInput, false)
     }
 
     /// Let go of every key and button the agent holds (drive mode), as a stop
@@ -890,7 +1109,22 @@ impl<T: Transport> Client<T> {
     /// still parked (normally nothing) and succeeds.
     pub fn stop_by_user(&mut self) -> Result<(), String> {
         self.arbiter.kill.trigger("Stopped by the user");
-        self.interrupt(NackScope::Escape, true)
+        // End Live explicitly too (the escape NACK also ends it brain-side;
+        // belt and braces, and the phase settles even if the NACK is lost).
+        let mut first_error = None;
+        if self.live_phase != LivePhase::Off {
+            if let Err(e) = self.send(ev::LIVE_STOP, &Empty {}) {
+                first_error = Some(e);
+            }
+            self.live_phase = LivePhase::Off;
+        }
+        match self.interrupt(NackScope::Escape, true) {
+            Err(e) => Err(first_error.unwrap_or(e)),
+            Ok(()) => match first_error {
+                Some(e) => Err(e),
+                None => Ok(()),
+            },
+        }
     }
 
     /// Shared takeover/stop path. State is settled (stopped flag,
@@ -901,6 +1135,11 @@ impl<T: Transport> Client<T> {
     fn interrupt(&mut self, scope: NackScope, kill: bool) -> Result<(), String> {
         if kill {
             self.stopped = true;
+            // Esc-twice / Stop end Live too: no more mic audio may go out,
+            // whatever the brain does with the escape NACK.
+            self.live_phase = LivePhase::Off;
+            self.voice_out.clear();
+            self.voice_out_bytes = 0;
         }
         let mut first_error = self.deny_pending_confirms().err();
         let released = self.release_input();
@@ -1010,7 +1249,11 @@ mod tests {
         }
 
         fn next(brain: &mut MemTransport) -> (String, Value) {
-            match brain.recv(Duration::from_secs(1)).unwrap().expect("client sent nothing") {
+            match brain
+                .recv(Duration::from_secs(1))
+                .unwrap()
+                .expect("client sent nothing")
+            {
                 Incoming::Text(t) => {
                     let v: Value = serde_json::from_str(&t).unwrap();
                     (v["type"].as_str().unwrap().to_string(), v["data"].clone())
@@ -1120,6 +1363,238 @@ mod tests {
             assert!(client.pending_confirm().is_none());
             assert_eq!(next(&mut brain).1, json!({"confirm_id": "k2", "approved": false}));
             assert!(!client.capture_once().unwrap(), "stopped sessions capture nothing");
+        }
+    }
+
+    mod live {
+        use super::*;
+        use crate::fakes;
+        use crate::media::{self, MediaKind};
+        use crate::safety::UserEventKind;
+        use crate::transport::{Incoming, MemTransport, mem_pair};
+        use serde_json::Value;
+
+        fn live_session(declare_live: bool) -> (Client<MemTransport>, MemTransport, Value) {
+            let (client_end, mut brain) = mem_pair();
+            let (backends, _handles) = fakes::backends(None);
+            let mut cfg = ClientConfig::new("parwaz-test/0.1");
+            cfg.declare_live = declare_live;
+            let mut client = Client::new(cfg, client_end, backends);
+            brain
+                .send_text(encode(
+                    ev::SESSION_CREATED,
+                    Some("s_1"),
+                    0.0,
+                    1,
+                    &json!({"session": "s_1", "brain": "test"}),
+                ))
+                .unwrap();
+            client.start(Duration::from_secs(1)).unwrap();
+            let create = next_text(&mut brain).1;
+            (client, brain, create)
+        }
+
+        fn next_text(brain: &mut MemTransport) -> (String, Value) {
+            match brain
+                .recv(Duration::from_secs(1))
+                .unwrap()
+                .expect("client sent nothing")
+            {
+                Incoming::Text(t) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    (v["type"].as_str().unwrap().to_string(), v["data"].clone())
+                }
+                _ => panic!("expected a text envelope"),
+            }
+        }
+
+        fn brain_says(
+            brain: &mut MemTransport,
+            client: &mut Client<MemTransport>,
+            kind: &str,
+            data: Value,
+        ) -> BrainEvent {
+            brain.send_text(encode(kind, Some("s_1"), 1.0, 9, &data)).unwrap();
+            client.pump(Duration::from_secs(1)).unwrap().expect("event")
+        }
+
+        fn turn_on(client: &mut Client<MemTransport>, brain: &mut MemTransport) {
+            client.live_start(Some("fake:fixture"), true).unwrap();
+            assert_eq!(
+                next_text(brain),
+                (
+                    ev::LIVE_START.into(),
+                    json!({"provider": "fake:fixture", "speak": true})
+                )
+            );
+            assert_eq!(client.live_phase(), LivePhase::Starting);
+            // No mic audio before the brain says on: it would be buffered
+            // as push-to-talk.
+            assert!(client.send_audio(&[0, 0]).is_err());
+            let ev = brain_says(
+                brain,
+                client,
+                ev::LIVE_STATE,
+                json!({"on": true, "provider": "fake:fixture", "fps": 1, "audio_rate": 24000}),
+            );
+            assert!(matches!(ev, BrainEvent::LiveState(s) if s.on));
+            assert_eq!(client.live_phase(), LivePhase::On);
+            assert_eq!(client.live_provider(), Some("fake:fixture"));
+            assert_eq!(client.live_fps(), Some(1.0));
+            assert_eq!(client.live_audio_rate(), 24000);
+        }
+
+        #[test]
+        fn live_capabilities_declared_only_when_asked() {
+            let (_c, _b, create) = live_session(true);
+            let caps: Vec<&str> = create["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap())
+                .collect();
+            assert!(caps.contains(&"live") && caps.contains(&"voice.out"), "{caps:?}");
+            let (_c, _b, create) = live_session(false);
+            let caps: Vec<&str> = create["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap())
+                .collect();
+            assert!(!caps.contains(&"live"), "{caps:?}");
+        }
+
+        #[test]
+        fn audio_flows_only_while_on_and_voice_out_is_queued() {
+            let (mut client, mut brain, _create) = live_session(true);
+            assert!(client.send_audio(&[0, 0]).is_err(), "off: no audio");
+            turn_on(&mut client, &mut brain);
+            assert!(client.live_start(None, false).is_err(), "already on");
+            client.send_audio(&[1, 0, 2, 0]).unwrap();
+            match brain.recv(Duration::from_secs(1)).unwrap().unwrap() {
+                Incoming::Binary(bytes) => {
+                    let (kind, _ts, _seq, payload) = media::decode(&bytes).unwrap();
+                    assert_eq!(kind, MediaKind::AudioIn);
+                    assert_eq!(payload, &[1, 0, 2, 0]);
+                }
+                _ => panic!("expected binary audio"),
+            }
+            assert!(client.send_audio(&[0]).is_err(), "odd PCM16");
+            assert!(client.send_audio(&[]).is_err(), "empty");
+            assert!(
+                client.send_audio(&vec![0u8; MAX_AUDIO_CHUNK_BYTES + 2]).is_err(),
+                "too big"
+            );
+            // Agent voice arrives as media kind 3 and queues for the UI.
+            brain
+                .send_binary(media::encode(MediaKind::VoiceOut, 2.0, 1, &[9, 0, 8, 0]))
+                .unwrap();
+            assert!(client.pump(Duration::from_secs(1)).unwrap().is_none());
+            assert_eq!(client.take_voice_out(), vec![vec![9, 0, 8, 0]]);
+            assert!(client.take_voice_out().is_empty());
+            // Transcript/activity pass through pump untouched.
+            let ev = brain_says(
+                &mut brain,
+                &mut client,
+                ev::LIVE_TRANSCRIPT,
+                json!({"role": "user", "text": "open chrome", "final": true}),
+            );
+            assert!(matches!(ev, BrainEvent::LiveTranscript(t) if t.role == Speaker::User));
+            // Stop: live.stop out, phase Stopping, audio refused, brain
+            // confirms off.
+            client.live_stop().unwrap();
+            assert_eq!(next_text(&mut brain).0, ev::LIVE_STOP);
+            assert_eq!(client.live_phase(), LivePhase::Stopping);
+            assert!(client.send_audio(&[0, 0]).is_err());
+            brain_says(
+                &mut brain,
+                &mut client,
+                ev::LIVE_STATE,
+                json!({"on": false, "provider": "fake:fixture"}),
+            );
+            assert_eq!(client.live_phase(), LivePhase::Off);
+            client.live_stop().unwrap(); // idempotent, sends nothing
+            assert!(brain.recv(Duration::from_millis(30)).unwrap().is_none());
+        }
+
+        #[test]
+        fn refused_start_settles_off_with_the_reason() {
+            let (mut client, mut brain, _create) = live_session(true);
+            client.live_start(Some("gemini-live:x"), false).unwrap();
+            let _ = next_text(&mut brain);
+            let ev = brain_says(
+                &mut brain,
+                &mut client,
+                ev::LIVE_STATE,
+                json!({"on": false, "provider": "gemini-live:x", "error": "no key"}),
+            );
+            assert!(matches!(ev, BrainEvent::LiveState(s) if !s.on && s.error.as_deref() == Some("no key")));
+            assert_eq!(client.live_phase(), LivePhase::Off);
+            assert!(client.send_audio(&[0, 0]).is_err());
+        }
+
+        #[test]
+        fn interrupt_nacks_without_ending_live_but_stop_ends_it() {
+            let (mut client, mut brain, _create) = live_session(true);
+            turn_on(&mut client, &mut brain);
+            client.interrupt_by_user().unwrap();
+            let (kind, data) = next_text(&mut brain);
+            assert_eq!(kind, ev::INPUT_NACK);
+            assert_eq!(data["scope"], json!("user-input"));
+            assert_eq!(client.live_phase(), LivePhase::On, "interrupt keeps Live on");
+            client.send_audio(&[0, 0]).unwrap();
+            let _ = brain.recv(Duration::from_secs(1)).unwrap();
+            client.stop_by_user().unwrap();
+            assert_eq!(next_text(&mut brain).0, ev::LIVE_STOP);
+            let (kind, data) = next_text(&mut brain);
+            assert_eq!(kind, ev::INPUT_NACK);
+            assert_eq!(data["scope"], json!("escape"));
+            assert_eq!(client.live_phase(), LivePhase::Off);
+            assert!(client.stopped());
+            assert!(client.send_audio(&[0, 0]).is_err());
+            assert!(client.live_start(None, false).is_err(), "stopped for good");
+        }
+
+        #[test]
+        fn esc_twice_ends_live_and_blocks_audio() {
+            let (mut client, mut brain, _create) = live_session(true);
+            turn_on(&mut client, &mut brain);
+            let esc = |t: f64| UserEvent {
+                kind: UserEventKind::KeyDown { escape: true },
+                tag: 0,
+                t,
+            };
+            client.on_user_event(esc(10.0)).unwrap();
+            assert_eq!(client.live_phase(), LivePhase::On);
+            let d = client.on_user_event(esc(10.5)).unwrap();
+            assert_eq!(d, Decision::KillAll);
+            assert_eq!(client.live_phase(), LivePhase::Off);
+            assert!(client.send_audio(&[0, 0]).is_err());
+            let (kind, data) = next_text(&mut brain);
+            assert_eq!(kind, ev::INPUT_NACK);
+            assert_eq!(data["scope"], json!("escape"), "brain ends Live on this");
+        }
+
+        #[test]
+        fn unchanged_frames_are_not_resent_unless_forced() {
+            let (mut client, mut brain, _create) = live_session(true);
+            // Fake capture always grabs the same fixture JPEG.
+            assert_eq!(client.capture_once_if_changed(false).unwrap(), CaptureOutcome::Sent);
+            let _ = brain.recv(Duration::from_secs(1)).unwrap(); // frame binary
+            assert_eq!(next_text(&mut brain).0, ev::FRAME_META);
+            assert_eq!(
+                client.capture_once_if_changed(false).unwrap(),
+                CaptureOutcome::Unchanged
+            );
+            assert!(
+                brain.recv(Duration::from_millis(30)).unwrap().is_none(),
+                "nothing resent"
+            );
+            assert_eq!(client.capture_once_if_changed(true).unwrap(), CaptureOutcome::Sent);
+            let _ = brain.recv(Duration::from_secs(1)).unwrap();
+            assert_eq!(next_text(&mut brain).0, ev::FRAME_META);
+            // capture_once (task path) always sends.
+            assert!(client.capture_once().unwrap());
         }
     }
 }

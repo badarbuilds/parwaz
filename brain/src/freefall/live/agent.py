@@ -25,8 +25,9 @@ from typing import Any
 
 from PIL import Image, ImageChops
 
-from .. import draw
+from .. import draw, hostlog
 from ..audio.utterance import is_stop
+from ..redact import redact
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
@@ -353,6 +354,27 @@ class LiveAgent:
             pass
 
     # ------------------------------------------------------------------- pumps
+    def _log_error(self, where: str, exc: BaseException | str) -> str:
+        """Parwaz: one structured stderr line for the host Logs section
+        (`ERROR voice live ...`), scrubbed by hostlog; returns the short
+        client-facing text. Kinds/ids only — never transcripts or keys."""
+        detail = exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"
+        detail = " ".join(redact(detail).split())[:300]
+        hostlog.log(
+            "error",
+            "voice",
+            f"live {where} failed provider={hostlog.split_spec(self.backend.name)[0]} "
+            f"model={hostlog.split_spec(self.backend.name)[1]}: {detail}",
+        )
+        self.metrics.errors.append(detail[:200])
+        return detail
+
+    def _schedule_stop(self) -> None:
+        """End Live after a pump failure, from a fresh task: agent.close()
+        cancels the pump tasks, so a pump must not await live_stop itself."""
+        if getattr(self.s, "live", None) is self and not self.closed:
+            asyncio.get_running_loop().create_task(self.s.live_stop(disconnected=True))
+
     async def _audio(self) -> None:
         while True:
             pcm = await self.audio_q.get()
@@ -361,7 +383,17 @@ class LiveAgent:
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
                 self.last_voice_t = self.s.clock.now()
-            await self.backend.send_audio(pcm, 24000)
+            try:
+                await self.backend.send_audio(pcm, 24000)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Parwaz: a dead mic pump used to die silently while the
+                # client still showed Live on. Surface it and end Live.
+                detail = self._log_error("audio", exc)
+                await self.s.emit("error", code="live", message=f"Live audio failed: {detail}"[:300])
+                self._schedule_stop()
+                return
 
     def frame_gap(self) -> float:
         """Seconds between frames right now (see __init__)."""
@@ -394,7 +426,15 @@ class LiveAgent:
                 # never resend it as if it were the screen now.
                 held = getattr(self.s, "frames_held", None) is not None or (f is not None and self.frame_held(f))
                 if f is not None and prev is not None and idle > self.keepalive_s and not held:
-                    await self.backend.send_frame(f)  # keeps the 120 s idle timer away
+                    try:
+                        await self.backend.send_frame(f)  # keeps the 120 s idle timer away
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        detail = self._log_error("frames", exc)
+                        await self.s.emit("error", code="live", message=f"Live screen failed: {detail}"[:300])
+                        self._schedule_stop()
+                        return
                 continue
             # Wait out the gap, but wake early when the user starts talking.
             while (wait := self.frame_gap() - (time.monotonic() - last_sent)) > 0:
@@ -417,7 +457,18 @@ class LiveAgent:
             if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
                 send, note = self._crop(f, img, box)
                 self.metrics.crops_sent += 1
-            if await self.backend.send_frame(send, note):
+            try:
+                sent = await self.backend.send_frame(send, note)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Parwaz: same as the audio pump — surface and end Live
+                # instead of a silent zombie session.
+                detail = self._log_error("frames", exc)
+                await self.s.emit("error", code="live", message=f"Live screen failed: {detail}"[:300])
+                self._schedule_stop()
+                return
+            if sent:
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
                 prev = img
@@ -435,17 +486,29 @@ class LiveAgent:
         ), note
 
     async def _events(self) -> None:
-        async for ev in self.backend.events():
-            try:
-                await self._on_event(ev)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self.metrics.errors.append(f"{type(exc).__name__}: {exc}"[:200])
-            if ev.kind == "closed":
+        try:
+            async for ev in self.backend.events():
+                try:
+                    await self._on_event(ev)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._log_error("event", exc)
+                if ev.kind == "closed":
+                    if self.s.live is self:
+                        await self.s.live_stop(disconnected=True)
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Parwaz: the backend's event stream itself died (not a clean
+            # "closed"). Log it, tell the client, and end Live instead of
+            # leaving a session that looks on but hears nothing.
+            detail = self._log_error("events", exc)
+            if not self.closed:
+                await self.s.emit("error", code="live", message=f"Live session failed: {detail}"[:300])
                 if self.s.live is self:
                     await self.s.live_stop(disconnected=True)
-                return
 
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
@@ -509,6 +572,15 @@ class LiveAgent:
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
+                elif s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:
+                    # Parwaz: barge-in on non-duplex backends too — the
+                    # user started talking while the agent's voice is
+                    # still queued at the client, so tell it to drop the
+                    # queued voice now, not when response.done lands.
+                    self.playing_until = NOT_PLAYING
+                    self.agent_text = ""
+                    self.metrics.interrupts += 1
+                    await s.emit("live.activity", who="agent", active=False, interrupted=True)
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
@@ -524,7 +596,11 @@ class LiveAgent:
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
-            self.metrics.errors.append(ev.text[:200])
+            # Parwaz: provider errors reach the Logs section (structured
+            # stderr) and the client (error code "live"), not just the
+            # in-memory metrics nobody sees.
+            detail = self._log_error("provider", ev.text or "error")
+            await s.emit("error", code="live", message=f"Live provider error: {detail}"[:300])
 
     async def _barge_in(self) -> None:
         """The user started talking on a full-duplex backend, which sends no
@@ -601,7 +677,7 @@ class LiveAgent:
         try:
             await self.backend.send_tool_result(ev.call_id, ev.name, result)
         except Exception as exc:
-            self.metrics.errors.append(f"tool reply: {exc}"[:200])
+            self._log_error(f"tool reply {ev.name}", exc)
 
     def _ref(self, found: Found) -> str:
         key = f"t{len(self.refs) + 1}"

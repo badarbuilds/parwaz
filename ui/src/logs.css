@@ -95,6 +95,17 @@
 .logs-badge-info { background: var(--surface-sunken); color: var(--ink-2); }
 .logs-badge-debug { background: transparent; color: var(--ink-3); border-color: var(--hairline); }
 
+/* Live-mode entries (source 'live'): accent edge + solid LIVE badge,
+   same tokens as the buddy badge. Error/warn edges still win. */
+.logs-row.logs-live { border-left-color: var(--accent); }
+.logs-row.logs-live.logs-level-error { border-left-color: var(--danger); }
+.logs-row.logs-live.logs-level-warn { border-left-color: var(--hold); }
+.logs-live-badge {
+  flex: none; margin-top: 1px;
+  background: var(--accent); color: #ffffff; border-color: transparent;
+  font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
+}
+
 .logs-source-name {
   flex: 0 1 88px; min-width: 0; margin-top: 2px;
   font-family: var(--font-mono); font-size: var(--text-caption);

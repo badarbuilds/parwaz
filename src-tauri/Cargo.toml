@@ -1,6 +1,6 @@
 [package]
 name = "parwaz-app"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Parwaz — talk, it clicks. Windows GUI voice-and-screen agent."
 license = "MIT"
@@ -60,3 +60,9 @@ rustls = { version = "=0.23.49", default-features = false, features = ["ring", "
 # windows-native-keyring-store.
 [target.'cfg(windows)'.dependencies]
 keyring = "=4.2.0"
+# Live mode audio (Lane B, 0.1.3): WASAPI mic capture + agent-voice
+# playback in src/live_audio.rs. Windows-only target dep: non-Windows dev
+# builds compile the Unsupported stub and never build the audio stack.
+# Default features only (WASAPI host; no ASIO/JACK). Exact-pinned like the
+# rest of the tree; rust-version 1.85 matches the workspace floor.
+cpal = "=0.18.2"

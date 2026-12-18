@@ -7,6 +7,7 @@ import './tokens.css';
 import './components.css';
 import './app.css';
 import './logs.css';
+import './live.css';
 import { inTauri, invokeRaw } from './bridge';
 import { renderMain } from './views/main';
 import { renderCommand } from './views/command';

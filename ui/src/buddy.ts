@@ -11,8 +11,28 @@ import {
 } from './buddies';
 
 export type BuddyState =
-  | 'idle' | 'listening' | 'thinking' | 'acting'
+  | 'idle' | 'listening' | 'thinking' | 'acting' | 'speaking'
   | 'waiting' | 'done' | 'stopped' | 'error';
+
+/** Live phases the buddy can show (live.ts LivePhase, mirrored here so
+ *  buddy.ts stays dependency-free). */
+export type BuddyLivePhase =
+  | 'off' | 'connecting' | 'listening' | 'thinking' | 'acting'
+  | 'speaking' | 'waiting' | 'error' | 'stopped';
+
+const LIVE_PHASE_STATE: Record<BuddyLivePhase, BuddyState> = {
+  off: 'idle', connecting: 'thinking', listening: 'listening',
+  thinking: 'thinking', acting: 'acting', speaking: 'speaking',
+  waiting: 'waiting', error: 'error', stopped: 'stopped',
+};
+
+const LIVE_PHASE_PILL: Record<BuddyLivePhase, string> = {
+  off: 'Live off', connecting: 'Live · Connecting',
+  listening: 'Live · Listening', thinking: 'Live · Thinking',
+  acting: 'Live · Acting', speaking: 'Live · Speaking',
+  waiting: 'Live · Waiting for you', error: 'Live · Something went wrong',
+  stopped: 'Live · Stopped',
+};
 
 const ANTICS = [
   'wave', 'hop', 'spin', 'stretch', 'yawn', 'peek',
@@ -31,8 +51,8 @@ const GIGGLE_LINES = [
 
 const STATE_LABEL: Record<BuddyState, string> = {
   idle: 'Idle', listening: 'Listening', thinking: 'Thinking',
-  acting: 'Working', waiting: 'Waiting for you', done: 'Done',
-  stopped: 'Stopped', error: 'Something went wrong',
+  acting: 'Working', speaking: 'Speaking', waiting: 'Waiting for you',
+  done: 'Done', stopped: 'Stopped', error: 'Something went wrong',
 };
 
 export interface BuddyOptions {
@@ -51,6 +71,8 @@ export class Buddy {
   private buddyEl: HTMLElement;
   private bubbleEl: HTMLElement | null;
   private pillEl: HTMLElement | null;
+  private liveBadgeEl: HTMLElement | null;
+  private livePhase: BuddyLivePhase = 'off';
   private pupilsEl: SVGGElement | null;
   private state: BuddyState = 'idle';
   private anticTimer: number | undefined;
@@ -71,15 +93,18 @@ export class Buddy {
     this.element.className = 'buddy-wrap';
     this.element.innerHTML = `
       ${opts.bubble ? '<div class="bubble buddy-bubble" hidden></div>' : ''}
-      <div class="buddy" data-state="idle" title="${this.def.name}">
+      <div class="buddy" data-state="idle" data-live-phase="off" title="${this.def.name}">
         <div class="buddy-rings" aria-hidden="true"><span></span><span></span><span></span></div>
         <span class="buddy-svg"></span>
+        <span class="buddy-live-badge" hidden aria-hidden="true"><span class="buddy-live-dot"></span>LIVE</span>
       </div>
       ${opts.pill ? '<div class="pill buddy-pill" hidden></div>' : ''}`;
     this.renderSvg();
     this.buddyEl = this.element.querySelector('.buddy') as HTMLElement;
     this.bubbleEl = this.element.querySelector('.buddy-bubble');
     this.pillEl = this.element.querySelector('.buddy-pill');
+    this.liveBadgeEl = this.element.querySelector('.buddy-live-badge');
+    this.element.dataset.livePhase = 'off';
     this.pupilsEl = this.element.querySelector('.pupils');
 
     if (opts.interactive !== false) {
@@ -221,11 +246,14 @@ export class Buddy {
     if (this.pillEl) {
       if (state === 'idle') {
         this.pillEl.hidden = true;
+        delete this.pillEl.dataset.phase;
       } else {
         this.pillEl.hidden = false;
         const dotClass = state === 'done' ? 'dot-ok'
+          : state === 'speaking' ? 'dot-ok dot-pulse'
           : state === 'error' || state === 'stopped' ? 'dot-danger'
-          : state === 'waiting' ? 'dot-hold' : 'dot-accent dot-pulse';
+          : state === 'waiting' || state === 'thinking' ? 'dot-hold dot-pulse'
+          : 'dot-accent dot-pulse';
         this.pillEl.innerHTML = `<span class="dot ${dotClass}"></span>${label ?? STATE_LABEL[state]}`;
       }
     }
@@ -237,6 +265,30 @@ export class Buddy {
   }
 
   getState(): BuddyState { return this.state; }
+
+  /**
+   * Live indicator: a solid LIVE badge on the buddy plus the status
+   * pill naming the phase (Listening / Thinking / Acting / Speaking…),
+   * with the matching pose. 'off' clears badge + pill back to idle;
+   * 'stopped'/'error' show briefly, then the caller settles to 'off'
+   * or idle. The badge is inside the buddy box, so companion geometry
+   * (88px buddy, pill reserve) is unchanged.
+   */
+  setLivePhase(phase: BuddyLivePhase, label?: string): void {
+    this.livePhase = phase;
+    this.element.dataset.livePhase = phase;
+    this.buddyEl.dataset.livePhase = phase;
+    const active = phase !== 'off' && phase !== 'stopped' && phase !== 'error';
+    if (this.liveBadgeEl) this.liveBadgeEl.hidden = !active;
+    if (phase === 'off') {
+      this.setState('idle');
+      return;
+    }
+    this.setState(LIVE_PHASE_STATE[phase], label ?? LIVE_PHASE_PILL[phase]);
+    if (this.pillEl) this.pillEl.dataset.phase = phase;
+  }
+
+  getLivePhase(): BuddyLivePhase { return this.livePhase; }
 
   say(text: string, ms = 3600): void {
     if (!this.bubbleEl || !text) return;

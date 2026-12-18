@@ -9,6 +9,14 @@
 // payload) through bridge.listenTauri — @tauri-apps/api is not a
 // dependency of this UI, the bridge helper is the established pattern.
 //
+// Live mode (0.1.3, ui/LIVE-CONTRACT.md): the host logs the Live
+// lifecycle (started / listening / acting / speaking / stopped /
+// error, with provider + model in detail) as ordinary entries with
+// source 'live'. They render with a LIVE badge and an accent edge so
+// a session can be followed at a glance, and the source filter offers
+// them as "live (Live mode)". No second event channel is rendered
+// here, so a Live event can never appear twice.
+//
 // Honesty rule: demo entries exist ONLY in the plain-browser preview
 // (no Tauri host) and are labelled as demo data in the header, the
 // banner, exports and diagnostics. In the installed app a missing or
@@ -66,6 +74,11 @@ const LEVEL_LABEL: Record<LogLevel, string> = {
   warn: 'WARN',
   error: 'ERROR',
 };
+
+/** Live-mode entries carry source 'live' (ui/LIVE-CONTRACT.md). */
+export function isLiveLogEntry(e: Pick<LogEntry, 'source'>): boolean {
+  return e.source.trim().toLowerCase() === 'live';
+}
 
 function isLogLevel(v: unknown): v is LogLevel {
   return v === 'debug' || v === 'info' || v === 'warn' || v === 'error';
@@ -153,7 +166,12 @@ function demoEntries(): LogEntry[] {
     [268, 'info', 'session', 'Task started: open Chrome', null],
     [240, 'debug', 'brain', 'Plan received: 3 steps', '1. Find the Chrome window\n2. Bring it to the front\n3. Verify it is focused'],
     [205, 'info', 'session', 'Task finished in 2.8s', null],
-    [160, 'error', 'voice', 'Microphone test failed: no input device answered', 'Error: NotFoundError — no audio input device\nCheck Windows Settings > Privacy > Microphone.'],
+    [188, 'info', 'live', 'Live started (demo data)', 'provider=gemini-live model=default mic=system-default source=buddy-click'],
+    [180, 'info', 'live', 'Live listening (demo data)', null],
+    [171, 'info', 'live', 'Live acting: Open Chrome (demo data)', 'action=open target=Chrome'],
+    [163, 'info', 'live', 'Live speaking (demo data)', null],
+    [154, 'info', 'live', 'Live stopped: Esc twice (demo data)', 'reason=esc-twice duration_s=34'],
+    [140, 'error', 'voice', 'Microphone test failed: no input device answered', 'Error: NotFoundError — no audio input device\nCheck Windows Settings > Privacy > Microphone.'],
     [128, 'warn', 'updater', 'Update check skipped: no connection', null],
     [92, 'info', 'updater', 'Update check finished: already on the latest version', null],
     [55, 'debug', 'buddy', 'Buddy idle antics: wave', null],
@@ -171,9 +189,11 @@ function demoEntries(): LogEntry[] {
 
 const DEMO_LIVE: [LogLevel, string, string][] = [
   ['debug', 'buddy', 'Buddy idle antics: hop (demo)'],
+  ['info', 'live', 'Live listening (demo)'],
   ['info', 'session', 'Heartbeat: host is responsive (demo)'],
   ['debug', 'host', 'Window focus unchanged (demo)'],
   ['warn', 'provider', 'Provider latency above 3s (demo)'],
+  ['info', 'live', 'Live stopped: buddy click (demo)'],
   ['info', 'session', 'Waiting for the next task (demo)'],
 ];
 
@@ -326,7 +346,7 @@ export function renderLogs(container: HTMLElement, opts: LogsViewOptions = {}): 
     if (levelFilter !== 'all' && e.level !== levelFilter) return false;
     if (sourceFilter !== 'all' && e.source !== sourceFilter) return false;
     if (search) {
-      const hay = `${e.level} ${e.source} ${e.message} ${e.detail ?? ''}`.toLowerCase();
+      const hay = `${e.level} ${e.source} ${isLiveLogEntry(e) ? 'live mode' : ''} ${e.message} ${e.detail ?? ''}`.toLowerCase();
       if (!hay.includes(search)) return false;
     }
     return true;
@@ -372,7 +392,7 @@ export function renderLogs(container: HTMLElement, opts: LogsViewOptions = {}): 
     for (const s of sources) {
       const o = document.createElement('option');
       o.value = s;
-      o.textContent = s;
+      o.textContent = s.trim().toLowerCase() === 'live' ? 'live (Live mode)' : s;
       sourceSelect.append(o);
     }
     sourceSelect.value = sourceFilter;
@@ -387,7 +407,8 @@ export function renderLogs(container: HTMLElement, opts: LogsViewOptions = {}): 
 
   function rowFor(e: LogEntry): HTMLElement {
     const when = formatWhen(e.ts_ms);
-    const row = h(`<div class="logs-row logs-level-${e.level}"></div>`);
+    const live = isLiveLogEntry(e);
+    const row = h(`<div class="logs-row logs-level-${e.level}${live ? ' logs-live' : ''}"></div>`);
     const main = h(`
       <div class="logs-row-main">
         <time class="logs-time" datetime="${esc(new Date(e.ts_ms).toISOString())}" title="${esc(when.full)}">
@@ -395,6 +416,7 @@ export function renderLogs(container: HTMLElement, opts: LogsViewOptions = {}): 
           <span class="logs-clock">${esc(when.time)}</span>
         </time>
         <span class="badge logs-level-badge logs-badge-${e.level}">${LEVEL_LABEL[e.level]}</span>
+        ${live ? '<span class="badge logs-live-badge" title="Live mode">LIVE</span>' : ''}
         <span class="logs-source-name" title="${esc(e.source)}">${esc(e.source)}</span>
         <span class="logs-message">${esc(e.message)}</span>
       </div>`);

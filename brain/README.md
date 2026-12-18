@@ -49,6 +49,18 @@ Parwaz changes so far (Phase 0):
   `/audio/speech`. Brain-side API: `audio/tts.speech_payload` →
   `{text, route, voice, mime, audio_b64, truncated}` for the session
   protocol to attach to `say` events.
+- Live mode (0.1.3): `live_provider` spec (`gemini-live:gemini-live-1`
+  default, `openai-realtime:<model>`, experimental
+  `qwen:qwen3.8-omni-flash-realtime`, `fake:fixture`) via
+  `serve --live-provider`, `FREEFALL_LIVE_PROVIDER`, user config, or the
+  owner client's `live.start {provider, speak}`. Keys:
+  `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENAI_API_KEY`, `DASHSCOPE_API_KEY`.
+  Every `live.start` is answered with `live.state`; provider/pump failures
+  surface as `error {code:"live"}` plus structured `ERROR voice …` stderr
+  lines for the Logs section. Exact client protocol, consent companies
+  (live + decider + grounder + planner) and limits:
+  `../../LIVE-CONTRACT.md` (Lane A). OpenAI/Qwen live backends are not yet
+  run against the real APIs; tests use fakes (`tests/test_parwaz_live.py`).
 
 ## Keys
 

@@ -129,6 +129,14 @@ pub fn recipient(spec: &str, base_url: &dyn Fn(&str) -> Option<String>) -> Optio
     }
 }
 
+/// Who a Live provider spec streams the microphone and screen to; None
+/// when it stays on this computer (`fake:…`). Live is not in
+/// `session.created`, so the client names the spec it asked for (or
+/// asks every time when the brain's configured provider is unknown).
+pub fn live_recipient(spec: &str, base_url: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    recipient(spec, base_url)
+}
+
 /// The brain itself, when `brain_url` is not on this computer: the screen
 /// goes to that machine before any model sees it.
 pub fn brain_recipient(brain_url: &str) -> Option<String> {
@@ -326,5 +334,18 @@ mod tests {
         assert_eq!(brain_recipient("ws://127.0.0.1:8765/v1/session"), None);
         assert_eq!(brain_recipient("ws://[::1]:8765/v1/session"), None);
         assert_eq!(brain_recipient("ws://localhost:8765/v1/session"), None);
+    }
+
+    #[test]
+    fn live_recipient_names_the_company_or_nothing_local() {
+        assert_eq!(
+            live_recipient("gemini-live:gemini-live-1", &none).as_deref(),
+            Some("Google")
+        );
+        assert_eq!(live_recipient("fake:fixture", &none), None);
+        assert_eq!(
+            live_recipient("openai-realtime:gpt-realtime", &none).as_deref(),
+            Some("OpenAI")
+        );
     }
 }

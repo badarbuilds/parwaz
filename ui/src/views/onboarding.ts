@@ -192,6 +192,8 @@ export function renderOnboarding(root: HTMLElement, opts: OnboardingOptions = {}
         'Sending, deleting and paying always ask first, and Esc stops a task instantly.'),
       factRow('key', 'Bring your own free key.',
         'Gemini is free and recommended. Your key is stored on this PC and sent only to the provider you pick.'),
+      factRow('waveform', 'Live mode: click your buddy and talk.',
+        'Live listens, talks back and acts until you click again or press Esc twice. While Live is on, your voice and screen stream to the company you choose (Gemini Live by default); password fields are never read. You can turn Live off any time in Settings → Voice / Live.'),
     );
   }
 
@@ -360,7 +362,7 @@ export function renderOnboarding(root: HTMLElement, opts: OnboardingOptions = {}
       factRow('history', 'History stays local.',
         'The last 100 tasks are kept on this PC only, and you can clear them any time.'),
       factRow('stop', 'Stop any time.',
-        'Press Esc or hit Stop and the task ends immediately.'),
+        'Press Esc twice (or click your buddy during Live) and everything stops immediately.'),
     );
   }
 
@@ -425,7 +427,11 @@ export function renderOnboarding(root: HTMLElement, opts: OnboardingOptions = {}
         : 'Not saved yet — add it in Settings → Model';
     body.append(
       heading('You are set',
-        'Press Ctrl+Space or click Parwaz from anywhere and say what to do. Dry-run stays the default until you pick another mode.'),
+        'Click your buddy to start Live and just talk, or press Ctrl+Space to type. Dry-run stays the default until you pick another mode.'),
+      factRow('waveform', 'Live mode:',
+        settings.liveEnabled
+          ? 'On — click your buddy to start, click again or press Esc twice to stop. Right-click your buddy to type instead.'
+          : 'Off — turn it on in Settings → Voice / Live whenever you are ready.'),
       factRow('cpu', 'Provider:', `${provider.name}${settings.model ? ` · ${settings.model}` : ''}`),
       factRow('key', 'API key:', keyLine),
       factRow('shield', 'Safety:',
