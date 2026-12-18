@@ -1001,6 +1001,8 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = private; // 0600 mode is Unix-only; Windows inherits the AppData ACL.
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
