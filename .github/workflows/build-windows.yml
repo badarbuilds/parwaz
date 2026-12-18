@@ -1,0 +1,200 @@
+# Parwaz Phase 0 Windows pipeline: version check, tests, NSIS package.
+# Conventions adapted from the Freefall base CI (research/04-packaging.md §6):
+# read-only token, no pull_request_target, no secrets, actions pinned by
+# commit SHA where the base repo already pins them (checkout, setup-python,
+# upload-artifact — SHAs reused verbatim from base ci.yml / release.yml),
+# Rust toolchain pinned via RUST_TOOLCHAIN (same 1.98.1 as base).
+#
+# UNPINNED (flagged): actions/setup-node and actions/cache are not used by
+# the base repo, so no verified SHA was available to reuse; they use major
+# version tags (v4). Pin them by SHA before public release.
+#
+# UNTESTED: this workflow has never run. Steps marked UNTESTED depend on
+# other lanes' Phase 0 layout (ui/package.json scripts, tauri.conf.json
+# resources mapping, brain test layout) and must be confirmed on first run.
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  NODE_VERSION: "22.11.0"
+  PYTHONDONTWRITEBYTECODE: "1"
+  CARGO_TERM_COLOR: never
+  # Static CRT: a clean Windows has no VC++ runtime (base packaging lesson).
+  RUSTFLAGS: "-C target-feature=+crt-static"
+
+jobs:
+  version-check:
+    name: version-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Version 0.1.0 consistent (Cargo.toml, tauri.conf.json, brain pyproject)
+        run: python packaging/check-version.py
+
+  test:
+    name: test
+    runs-on: windows-latest
+    timeout-minutes: 40
+    needs: version-check
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Rust toolchain (pinned)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      # UNPINNED action (see header). Cache key includes toolchain + RUSTFLAGS
+      # so a flags change cannot restore stale artifacts.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ env.RUSTFLAGS }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Rust tests (protocol, core, session) and windows check
+        run: |
+          cargo test --locked -p freefall-protocol -p freefall-client-core -p parwaz-session
+          cargo check --locked -p freefall-windows --all-targets
+      # UNTESTED: assumes brain/ is pip-installable (src layout) with tests
+      # under brain/tests and provider tests selectable with -k provider.
+      # Exit code 5 (no tests collected) is a warning in Phase 0, not a pass
+      # to rely on: remove the tolerance once provider tests exist.
+      - name: Brain provider tests
+        run: |
+          python -m pip install --disable-pip-version-check pytest
+          python -m pip install --disable-pip-version-check -e ./brain
+          set +e
+          python -m pytest brain/tests -k provider -q -p no:cacheprovider
+          code=$?
+          set -e
+          if [ "$code" -eq 5 ]; then
+            echo "::warning::no brain provider tests collected yet (Phase 0)"
+          elif [ "$code" -ne 0 ]; then
+            exit "$code"
+          fi
+
+  package:
+    name: package
+    runs-on: windows-latest
+    timeout-minutes: 60
+    needs: test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      # UNPINNED action (see header); Node version itself is pinned exact.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      # UNPINNED action (see header).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ env.RUSTFLAGS }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      # Cache the embeddable-Python zip only; stage-brain.ps1 re-verifies its
+      # pinned SHA-256 on every run, cached or not. Never cache the staged
+      # brain tree (it must follow the dependency lock).
+      - uses: actions/cache@v4
+        with:
+          path: packaging/out/python-embed.zip
+          key: python-embed-3.13.17-9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38
+      # ui/package-lock.json is committed (coordinator integration,
+      # 2026-12-18), so npm ci is the normal path; the install fallback only
+      # guards a deleted lockfile.
+      - name: Build UI
+        shell: bash
+        run: |
+          if [ -f ui/package-lock.json ]; then
+            npm --prefix ui ci
+          else
+            echo "::warning::ui/package-lock.json missing; using npm install (unlocked)"
+            npm --prefix ui install
+          fi
+          npm --prefix ui run build
+      # Icons are generated, not committed (repo stays binary-free so it can
+      # be snapshot-pushed); generate_icons.py is the source of truth.
+      - name: Generate app icons
+        shell: bash
+        run: |
+          python -m pip install --quiet pillow
+          python src-tauri/icons/generate_icons.py
+      - name: Stage brain (embeddable Python + brain tree)
+        shell: pwsh
+        run: packaging/stage-brain.ps1 -HostPython python
+      # @tauri-apps/cli is an exact-pinned ui devDependency (2.13.1) with a
+      # committed package-lock.json (coordinator integration, 2026-12-18),
+      # so the local CLI binary is used, never npx-fetched.
+      # src-tauri/tauri.conf.json points frontendDist at the ui build output
+      # and bundle.resources maps resources/brain -> brain (see
+      # packaging/README.md). If tauri.conf.json defines beforeBuildCommand,
+      # the UI build above is duplicated but harmless.
+      # Signing: Phase 0 ships unsigned (decision 2026-12-18). No signing
+      # secrets are referenced; add the OV-cert signCommand step here later,
+      # gated all-or-none on its secrets, before artifact upload.
+      - name: Tauri build (NSIS, currentUser, WebView2 embedBootstrapper)
+        shell: bash
+        run: ./ui/node_modules/.bin/tauri.cmd build --bundles nsis
+      # UNTESTED: bundle output is target/release/bundle/nsis for a workspace
+      # build, src-tauri/target/... if src-tauri is its own workspace; both
+      # are searched. Exactly one installer must exist.
+      - name: Locate installer
+        id: installer
+        shell: pwsh
+        run: |
+          $found = @(Get-ChildItem -Path target, src-tauri/target -Recurse -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'bundle[\\/]nsis' })
+          if ($found.Count -ne 1) { throw "expected one NSIS installer, found $($found.Count): $($found.FullName -join ', ')" }
+          Write-Host "installer: $($found[0].FullName)"
+          "path=$($found[0].FullName)" >> $env:GITHUB_OUTPUT
+      - name: Silent install / check / silent uninstall
+        shell: pwsh
+        run: packaging/check-nsis.ps1 -Installer "${{ steps.installer.outputs.path }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: parwaz-windows-installer
+          path: ${{ steps.installer.outputs.path }}
+          if-no-files-found: error
