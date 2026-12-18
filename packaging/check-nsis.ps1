@@ -26,11 +26,14 @@
   and reports what it found, so a rename fails loudly in the log, not silently.
 
 .EXAMPLE
-  pwsh packaging/check-nsis.ps1 -Installer target/release/bundle/nsis/Parwaz_0.1.0_x64-setup.exe
+  pwsh packaging/check-nsis.ps1 -Installer target/release/bundle/nsis/Parwaz_0.1.1_x64-setup.exe
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $Installer,
-  [string] $Version = "0.1.0",
+  # Expected Apps & features version. Empty (default) derives it from the
+  # installer filename (Parwaz_<version>_x64-setup.exe), so a version bump
+  # never needs a matching edit here.
+  [string] $Version = "",
   [string] $InstallDir = (Join-Path $env:LOCALAPPDATA "Parwaz"),
   [string] $ExeName = "Parwaz.exe"
 )
@@ -39,6 +42,15 @@ $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
 $Installer = (Resolve-Path -LiteralPath $Installer).Path
+if (-not $Version) {
+  $InstallerName = [IO.Path]::GetFileName($Installer)
+  if ($InstallerName -match '_(\d+\.\d+\.\d+)_') {
+    $Version = $Matches[1]
+  } else {
+    throw "cannot derive expected version from installer filename '$InstallerName'; pass -Version explicitly"
+  }
+}
+Write-Host "expected version: $Version"
 $UninstallKeys = @(
   "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
 )
