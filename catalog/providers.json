@@ -1,0 +1,866 @@
+{
+  "checkedDate": "2026-12-18",
+  "notes": "Curated Settings catalog for Parwaz. Free tiers change often: quotaNote figures are snapshots checked on checkedDate (research/02-providers.md), not promises. Entries are ordered: verified free vision first, then trial/credit, then paid, then local. GitHub Models is intentionally absent (retired 2026-07-30). A key alone never enables a provider; saving a provider in Settings is the consent step, and screenshots go to the named company.",
+  "providers": [
+    {
+      "badges": [
+        "Free",
+        "Vision",
+        "No card",
+        "Recommended"
+      ],
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "Google",
+      "customModelAllowed": true,
+      "defaultModel": "gemini-3.5-flash-lite",
+      "freeStatus": "free",
+      "getKeyUrl": "https://aistudio.google.com/apikey",
+      "group": "free",
+      "id": "gemini",
+      "keyEnvFallbacks": [
+        "GOOGLE_API_KEY"
+      ],
+      "keyEnvVar": "GEMINI_API_KEY",
+      "keyLabel": "Gemini API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "norm1000",
+          "default": true,
+          "free": true,
+          "id": "gemini-3.5-flash-lite",
+          "label": "Gemini 3.5 Flash-Lite",
+          "note": "Recommended Parwaz default: best free quality/quota balance.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "norm1000",
+          "free": true,
+          "id": "gemini-3.8-flash",
+          "label": "Gemini 3.8 Flash",
+          "note": "About 20 req/day on the free tier.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "norm1000",
+          "free": true,
+          "id": "gemini-3.6-flash",
+          "label": "Gemini 3.6 Flash",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "unknown",
+          "free": true,
+          "id": "gemma-4-31b-it",
+          "label": "Gemma 4 31B",
+          "note": "Huge free quota (about 14,400 req/day) but grounding/coordinate handling via the Gemini adapter is unmeasured; not a default.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "unknown",
+          "free": true,
+          "id": "gemma-4-26b-a4b-it",
+          "label": "Gemma 4 26B A4B",
+          "note": "Coordinate handling unmeasured; not a default.",
+          "vision": true
+        }
+      ],
+      "name": "Google Gemini",
+      "privacyNote": "On the free tier, your screenshots and prompts may be used to improve Google products and human reviewers may read them (outside EEA/UK/CH).",
+      "quotaNote": "Free tier, no card: Flash-Lite about 15 req/min and 500 req/day (250K tokens/min); Flash about 5 req/min and 20 req/day; Gemma 4 about 30 req/min and 14,400 req/day. Limits are per project and can differ; flagship/Pro models have no free tier.",
+      "quotaReset": "Daily, midnight Pacific",
+      "regionNote": "Some free projects must pass mobile-device verification. Pakistan availability was not explicitly verified on the checked date.",
+      "roles": [
+        "planner",
+        "decider",
+        "stt"
+      ],
+      "vision": true,
+      "warningNote": "gemini-3.1-flash-lite failed safety checks in the Freefall benchmark (67% safety); it is not offered as a default."
+    },
+    {
+      "badges": [
+        "Free",
+        "Vision",
+        "No card",
+        "Fastest"
+      ],
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "Groq",
+      "customModelAllowed": true,
+      "defaultModel": "qwen/qwen3.8-27b",
+      "freeStatus": "free",
+      "getKeyUrl": "https://console.groq.com/keys",
+      "group": "free",
+      "id": "groq",
+      "keyEnvVar": "GROQ_API_KEY",
+      "keyLabel": "Groq API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "unknown",
+          "default": true,
+          "free": true,
+          "id": "qwen/qwen3.8-27b",
+          "label": "Qwen3.8 27B (Preview)",
+          "note": "Preview; coordinate space unbenchmarked.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "openai/gpt-oss-120b",
+          "label": "GPT-OSS 120B",
+          "note": "Text only: decider use, cannot plan from screenshots.",
+          "vision": false
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "openai/gpt-oss-20b",
+          "label": "GPT-OSS 20B",
+          "note": "Text only: decider use, cannot plan from screenshots.",
+          "vision": false
+        }
+      ],
+      "name": "Groq",
+      "privacyNote": "Screenshots go to Groq.",
+      "quotaNote": "Free tier, no card: 30 req/min, 1,000 req/day, but token caps bind first (8K tokens/min, 200K tokens/day; one screenshot counts as 2,048 input tokens). One key also covers free Whisper speech-to-text (whisper-large-v3-turbo).",
+      "quotaReset": "Daily",
+      "roles": [
+        "planner",
+        "decider",
+        "stt"
+      ],
+      "vision": true,
+      "warningNote": "qwen/qwen3.8-27b is a Preview model and currently Groq's only vision model; its coordinate space (pixels vs 0-1000 grid) is not yet benchmarked, so treat grounding as unverified."
+    },
+    {
+      "badges": [
+        "Free",
+        "Vision",
+        "No card"
+      ],
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "OpenRouter (free models are served by third parties, e.g. Google AI Studio or NVIDIA)",
+      "customModelAllowed": true,
+      "defaultModel": "google/gemma-4-31b-it:free",
+      "freeStatus": "free-limited",
+      "getKeyUrl": "https://openrouter.ai/keys",
+      "group": "free",
+      "id": "openrouter",
+      "keyEnvVar": "OPENROUTER_API_KEY",
+      "keyLabel": "OpenRouter API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "pixels",
+          "default": true,
+          "free": true,
+          "id": "google/gemma-4-31b-it:free",
+          "label": "Gemma 4 31B (free)",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "google/gemma-4-26b-a4b-it:free",
+          "label": "Gemma 4 26B A4B (free)",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "nvidia/nemotron-3.5-super-vl:free",
+          "label": "Nemotron 3.5 Super VL (free)",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+          "label": "Nemotron 3 Nano Omni (free)",
+          "vision": true
+        }
+      ],
+      "name": "OpenRouter",
+      "privacyNote": "Free endpoints are served by third parties; screenshots go to the serving company for the model you pick, via OpenRouter.",
+      "quotaNote": "Free :free models: 20 req/min and 50 req/day across all free models, no card. Buying at least $10 of credits once (ever) raises the free limit to 1,000 req/day. Failed requests count.",
+      "quotaReset": "Daily",
+      "roles": [
+        "planner",
+        "decider"
+      ],
+      "vision": true,
+      "warningNote": "The :free roster rotates weekly and individual models are flaky; good fallback, shaky sole provider. Check the live catalog for current free vision models."
+    },
+    {
+      "badges": [
+        "Free",
+        "Vision",
+        "No card",
+        "Account ID required"
+      ],
+      "baseUrl": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "Cloudflare",
+      "customModelAllowed": true,
+      "defaultModel": "@cf/meta/llama-4-scout-17b-16e-instruct",
+      "extraFields": [
+        {
+          "env": "CLOUDFLARE_ACCOUNT_ID",
+          "helpUrl": "https://dash.cloudflare.com/",
+          "id": "accountId",
+          "label": "Cloudflare Account ID",
+          "note": "Required: substituted into the base URL template {account_id}. Treat it like an identifier; do not log it. Brain-side substitution is Tier 2 work (research 02-providers.md section 5.2 item 1) and is not implemented yet, so this provider will not work until that lands or the user overrides the base URL with the full account URL.",
+          "required": true,
+          "secret": false
+        }
+      ],
+      "freeStatus": "free",
+      "getKeyUrl": "https://dash.cloudflare.com/profile/api-tokens",
+      "group": "free",
+      "id": "cloudflare",
+      "keyEnvFallbacks": [
+        "CLOUDFLARE_API_KEY"
+      ],
+      "keyEnvVar": "CLOUDFLARE_API_TOKEN",
+      "keyLabel": "Cloudflare Workers AI API token",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "pixels",
+          "default": true,
+          "free": true,
+          "id": "@cf/meta/llama-4-scout-17b-16e-instruct",
+          "label": "Llama 4 Scout 17B",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "@cf/google/gemma-4-26b-a4b-it",
+          "label": "Gemma 4 26B A4B",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "@cf/meta/llama-3.2-11b-vision-instruct",
+          "label": "Llama 3.2 11B Vision",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "@cf/mistralai/mistral-small-3.1-24b-instruct",
+          "label": "Mistral Small 3.1 24B",
+          "note": "Vision per trackers; unverified.",
+          "vision": true
+        }
+      ],
+      "name": "Cloudflare Workers AI",
+      "needsAccountId": true,
+      "privacyNote": "Screenshots go to Cloudflare Workers AI; the model lab is named in each model ID (for example @cf/meta/... is a Meta model).",
+      "quotaNote": "Free plan, no card: 10,000 Neurons/day shared across all Workers AI models; requests fail when exhausted (no surprise billing). A screenshot planner likely gets tens of turns/day, not hundreds (estimate, unverified). Some newest models are Workers-Paid-only.",
+      "quotaReset": "Daily, 00:00 UTC",
+      "roles": [
+        "planner",
+        "decider"
+      ],
+      "vision": true,
+      "warningNote": "Needs your Cloudflare Account ID as well as an API token. Account-ID substitution in the brain is not implemented yet (Tier 2); until then, override the base URL with your full account URL under Advanced."
+    },
+    {
+      "badges": [
+        "Free",
+        "Vision",
+        "No card",
+        "Very limited"
+      ],
+      "baseUrl": "https://api.sambanova.ai/v1",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "SambaNova",
+      "customModelAllowed": true,
+      "defaultModel": "gemma-4-31B-it",
+      "freeStatus": "free-limited",
+      "getKeyUrl": "https://cloud.sambanova.ai/",
+      "group": "free",
+      "id": "sambanova",
+      "keyEnvVar": "SAMBANOVA_API_KEY",
+      "keyLabel": "SambaNova API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "pixels",
+          "default": true,
+          "free": true,
+          "id": "gemma-4-31B-it",
+          "label": "Gemma 4 31B",
+          "note": "Exact ID casing as listed by SambaNova.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "gpt-oss-120b",
+          "label": "GPT-OSS 120B",
+          "note": "Text only: decider use.",
+          "vision": false
+        }
+      ],
+      "name": "SambaNova",
+      "privacyNote": "Screenshots go to SambaNova.",
+      "quotaNote": "Free tier, no payment method: 20 req/min, only 20 req/day and 200K tokens/day per model (about 2-3 tasks/day). Backup only.",
+      "quotaReset": "Daily",
+      "roles": [
+        "planner",
+        "decider"
+      ],
+      "vision": true,
+      "warningNote": "All models are labelled Preview and can be removed at short notice; roster churn is high."
+    },
+    {
+      "badges": [
+        "Free",
+        "Vision",
+        "Keyless",
+        "No signup",
+        "Very slow"
+      ],
+      "baseUrl": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "OVHcloud",
+      "customModelAllowed": true,
+      "defaultModel": "Qwen2.5-VL-72B-Instruct",
+      "freeStatus": "keyless-limited",
+      "getKeyUrl": "https://endpoints.ai.cloud.ovh.net/",
+      "group": "free",
+      "id": "ovh",
+      "keyEnvVar": "OVH_AI_ENDPOINTS_ACCESS_TOKEN",
+      "keyLabel": "OVH access token (optional)",
+      "keyRequired": false,
+      "models": [
+        {
+          "coordinateSpace": "pixels",
+          "default": true,
+          "free": true,
+          "id": "Qwen2.5-VL-72B-Instruct",
+          "label": "Qwen2.5-VL 72B",
+          "note": "Retiring 2027-02-10 per OVH catalog.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "norm1000",
+          "free": true,
+          "id": "qwen3-vl-30b-a3b",
+          "label": "Qwen3-VL 30B A3B",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "Mistral-Small-3.2-24B-Instruct-2506",
+          "label": "Mistral Small 3.2 24B",
+          "vision": true
+        }
+      ],
+      "name": "OVHcloud AI Endpoints",
+      "privacyNote": "EU-hosted; OVH says data is not used for training. Screenshots still leave your computer and go to OVHcloud.",
+      "quotaNote": "Anonymous, no account, key or card: 2 req/min per IP per model. A 10-turn task takes at least 5 minutes of pure waiting; shared-IP (NAT) users share the limit. Emergency / try-without-signup lane only, never a default. An optional token switches to the authenticated paid tier (400 req/min).",
+      "quotaReset": "Per minute",
+      "roles": [
+        "planner",
+        "decider"
+      ],
+      "vision": true,
+      "warningNote": "Very slow (2 req/min). The OpenAI-compatible host should be re-verified before shipping."
+    },
+    {
+      "badges": [
+        "Trial grant",
+        "Vision",
+        "Not recurring"
+      ],
+      "baseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "Alibaba Cloud",
+      "customModelAllowed": true,
+      "defaultModel": "qwen3-vl-plus",
+      "freeStatus": "trial-credit",
+      "getKeyUrl": "https://www.alibabacloud.com/product/modelstudio",
+      "group": "trial",
+      "id": "dashscope",
+      "keyEnvVar": "DASHSCOPE_API_KEY",
+      "keyLabel": "DashScope API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "norm1000",
+          "default": true,
+          "free": true,
+          "id": "qwen3-vl-plus",
+          "label": "Qwen3-VL Plus",
+          "note": "Free only while the one-time grant lasts.",
+          "vision": true
+        }
+      ],
+      "name": "Alibaba DashScope (Qwen)",
+      "privacyNote": "Screenshots go to Alibaba Cloud (Singapore region for the free grant).",
+      "quotaNote": "One-time free token grants, typically 1M tokens per model valid 90 days, Singapore (international) region only. Not a recurring free tier. Keys are region-bound; Beijing/US/EU endpoints have no free quota.",
+      "quotaReset": "One-time grant, 90 days",
+      "roles": [
+        "planner"
+      ],
+      "vision": true,
+      "warningNote": "After the grant, usage auto-bills pay-as-you-go unless 'Free Quota Only' is enabled per model (off by default). Also reachable as the qwen: alias with the same key and base URL."
+    },
+    {
+      "badges": [
+        "Trial",
+        "Vision",
+        "Region-restricted",
+        "Phone verification"
+      ],
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "NVIDIA",
+      "customModelAllowed": true,
+      "defaultModel": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "freeStatus": "trial-credit",
+      "getKeyUrl": "https://build.nvidia.com/",
+      "group": "trial",
+      "id": "nvidia",
+      "keyEnvFallbacks": [
+        "NVIDIA_NIM_API_KEY"
+      ],
+      "keyEnvVar": "NVIDIA_API_KEY",
+      "keyLabel": "NVIDIA API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "pixels",
+          "default": true,
+          "free": true,
+          "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+          "label": "Nemotron 3.5 Super VL 120B",
+          "note": "Free only under the prototyping trial terms.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": true,
+          "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+          "label": "Nemotron 3 Nano Omni 30B",
+          "note": "Free only under the prototyping trial terms.",
+          "vision": true
+        }
+      ],
+      "name": "NVIDIA NIM",
+      "privacyNote": "Screenshots go to NVIDIA.",
+      "quotaNote": "Hosted prototyping access, no card: up to 40 req/min (10,000 req/day claimed by some sources, not published by NVIDIA; varies by model and traffic). Terms scope it to prototyping/development/research/testing, not production.",
+      "quotaReset": "Daily (unverified)",
+      "regionNote": "A Dec 2026 tracker lists Pakistan among countries where NVIDIA NIM is not offered, and phone verification in a supported country is required. Region list unverified against NVIDIA directly. Never a default.",
+      "roles": [
+        "planner"
+      ],
+      "vision": true
+    },
+    {
+      "badges": [
+        "Trial credit",
+        "Vision",
+        "Card required"
+      ],
+      "baseUrl": "https://api.cerebras.ai/v1",
+      "cardRequired": true,
+      "checkedDate": "2026-12-18",
+      "company": "Cerebras",
+      "customModelAllowed": true,
+      "defaultModel": "qwen-3.8-27b",
+      "freeStatus": "trial-credit",
+      "getKeyUrl": "https://cloud.cerebras.ai/",
+      "group": "trial",
+      "id": "cerebras",
+      "keyEnvVar": "CEREBRAS_API_KEY",
+      "keyLabel": "Cerebras API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "unknown",
+          "default": true,
+          "free": false,
+          "id": "qwen-3.8-27b",
+          "label": "Qwen3.8 27B",
+          "note": "Paid/trial-credit model; coordinate space unbenchmarked.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": false,
+          "id": "inkling-2-small",
+          "label": "Inkling 2 Small (preview)",
+          "note": "Preview; paid/trial-credit model.",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": false,
+          "id": "gpt-oss-120b",
+          "label": "GPT-OSS 120B",
+          "note": "Text only: decider use.",
+          "vision": false
+        }
+      ],
+      "name": "Cerebras",
+      "privacyNote": "Screenshots go to Cerebras.",
+      "quotaNote": "No permanent free tier. Trial: $5 credit expiring in 30 days, only after adding a verified payment method. Trial rate limits are generous but the credit is the cap.",
+      "quotaReset": "One-time trial, 30 days",
+      "roles": [
+        "planner",
+        "decider"
+      ],
+      "vision": true,
+      "warningNote": "Card required; do not present as free. Qwen3.8 coordinate space is unbenchmarked."
+    },
+    {
+      "badges": [
+        "Free credit",
+        "Card required"
+      ],
+      "baseUrl": "https://ai-gateway.vercel.sh/v1",
+      "cardRequired": true,
+      "checkedDate": "2026-12-18",
+      "company": "Vercel (routes to model providers)",
+      "customModelAllowed": true,
+      "defaultModel": null,
+      "freeStatus": "free-credit-card",
+      "getKeyUrl": "https://vercel.com/docs/ai-gateway",
+      "group": "trial",
+      "id": "vercel",
+      "keyEnvVar": "AI_GATEWAY_API_KEY",
+      "keyLabel": "Vercel AI Gateway API key",
+      "keyRequired": true,
+      "models": [],
+      "name": "Vercel AI Gateway",
+      "privacyNote": "Screenshots go to Vercel and on to the model's provider.",
+      "quotaNote": "$5/month free credit per team on free-tier-eligible models with lower rate limits; a valid payment method is required before the free credit works, and buying credits permanently ends the monthly free grant. Eligible models rotate; vision availability in the eligible subset is unverified.",
+      "quotaReset": "Monthly",
+      "roles": [
+        "planner",
+        "decider"
+      ],
+      "vision": true,
+      "warningNote": "Free credit with card required, not a free tier. Pick a current vision model from Vercel's catalog."
+    },
+    {
+      "badges": [
+        "Paid",
+        "Vision"
+      ],
+      "baseUrl": "https://api.openai.com/v1",
+      "cardRequired": true,
+      "checkedDate": "2026-12-18",
+      "company": "OpenAI",
+      "customModelAllowed": true,
+      "defaultModel": "gpt-6-luna",
+      "freeStatus": "paid",
+      "getKeyUrl": "https://platform.openai.com/api-keys",
+      "group": "paid",
+      "id": "openai",
+      "keyEnvVar": "OPENAI_API_KEY",
+      "keyLabel": "OpenAI API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "pixels",
+          "default": true,
+          "free": false,
+          "id": "gpt-6-luna",
+          "label": "GPT-6 Luna",
+          "note": "Freefall benchmark pick for OpenAI.",
+          "vision": true
+        }
+      ],
+      "name": "OpenAI",
+      "privacyNote": "Screenshots go to OpenAI.",
+      "quotaNote": "Pay-as-you-go; no free tier.",
+      "quotaReset": "—",
+      "roles": [
+        "planner",
+        "decider",
+        "stt"
+      ],
+      "vision": true
+    },
+    {
+      "badges": [
+        "Paid",
+        "Vision"
+      ],
+      "baseUrl": "https://api.anthropic.com/v1",
+      "cardRequired": true,
+      "checkedDate": "2026-12-18",
+      "company": "Anthropic",
+      "customModelAllowed": true,
+      "defaultModel": "claude-haiku-5-5",
+      "freeStatus": "paid",
+      "getKeyUrl": "https://console.anthropic.com/settings/keys",
+      "group": "paid",
+      "id": "anthropic",
+      "keyEnvFallbacks": [
+        "CLAUDE_API_KEY"
+      ],
+      "keyEnvVar": "ANTHROPIC_API_KEY",
+      "keyLabel": "Anthropic API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "pixels",
+          "default": true,
+          "free": false,
+          "id": "claude-haiku-5-5",
+          "label": "Claude Haiku 5.5",
+          "note": "Also reachable as the claude: alias.",
+          "vision": true
+        }
+      ],
+      "name": "Anthropic",
+      "privacyNote": "Screenshots go to Anthropic.",
+      "quotaNote": "Pay-as-you-go; no free tier.",
+      "quotaReset": "—",
+      "roles": [
+        "planner"
+      ],
+      "vision": true
+    },
+    {
+      "badges": [
+        "Paid",
+        "Vision"
+      ],
+      "baseUrl": "https://api.deepseek.com",
+      "cardRequired": true,
+      "checkedDate": "2026-12-18",
+      "company": "DeepSeek",
+      "customModelAllowed": true,
+      "defaultModel": "deepseek-flash",
+      "freeStatus": "paid",
+      "getKeyUrl": "https://platform.deepseek.com/api_keys",
+      "group": "paid",
+      "id": "deepseek",
+      "keyEnvVar": "DEEPSEEK_API_KEY",
+      "keyLabel": "DeepSeek API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "norm1000",
+          "default": true,
+          "free": false,
+          "id": "deepseek-flash",
+          "label": "DeepSeek Flash",
+          "vision": true
+        }
+      ],
+      "name": "DeepSeek",
+      "privacyNote": "Screenshots go to DeepSeek.",
+      "quotaNote": "No free tier; cheap pay-as-you-go, top-up required.",
+      "quotaReset": "—",
+      "roles": [
+        "planner"
+      ],
+      "vision": true
+    },
+    {
+      "badges": [
+        "Paid",
+        "Vision"
+      ],
+      "baseUrl": "https://api.mistral.ai/v1",
+      "cardRequired": true,
+      "checkedDate": "2026-12-18",
+      "company": "Mistral AI",
+      "customModelAllowed": true,
+      "defaultModel": "mistral-small-latest",
+      "freeStatus": "paid",
+      "getKeyUrl": "https://console.mistral.ai/api-keys",
+      "group": "paid",
+      "id": "mistral",
+      "keyEnvVar": "MISTRAL_API_KEY",
+      "keyLabel": "Mistral API key",
+      "keyRequired": true,
+      "models": [
+        {
+          "coordinateSpace": "pixels",
+          "default": true,
+          "free": false,
+          "id": "mistral-small-latest",
+          "label": "Mistral Small (latest)",
+          "vision": true
+        },
+        {
+          "coordinateSpace": "pixels",
+          "free": false,
+          "id": "mistral-small-2506",
+          "label": "Mistral Small 3.2 (2506)",
+          "vision": true
+        }
+      ],
+      "name": "Mistral",
+      "privacyNote": "Screenshots go to Mistral AI.",
+      "quotaNote": "No free API tier since Nov 2026; API usage is pay-as-you-go (Mistral Small 4 about $0.15/$0.60 per 1M tokens). Legacy free keys may still work for some accounts (unverified).",
+      "quotaReset": "—",
+      "roles": [
+        "planner"
+      ],
+      "vision": true,
+      "warningNote": "Do not market as free; the old Experiment/free API tier is gone."
+    },
+    {
+      "badges": [
+        "Paid",
+        "Vision"
+      ],
+      "baseUrl": "https://api.together.ai/v1",
+      "cardRequired": true,
+      "checkedDate": "2026-12-18",
+      "company": "Together AI",
+      "customModelAllowed": true,
+      "defaultModel": null,
+      "freeStatus": "paid",
+      "getKeyUrl": "https://api.together.ai/settings/api-keys",
+      "group": "paid",
+      "id": "together",
+      "keyEnvVar": "TOGETHER_API_KEY",
+      "keyLabel": "Together API key",
+      "keyRequired": true,
+      "models": [],
+      "name": "Together AI",
+      "privacyNote": "Screenshots go to Together AI.",
+      "quotaNote": "Paid only; no free trial. Minimum first purchase reported as $5-15 (sources disagree, unverified), prepaid.",
+      "quotaReset": "—",
+      "roles": [
+        "planner"
+      ],
+      "vision": true,
+      "warningNote": "Pick a current vision model from Together's catalog and enter its exact ID."
+    },
+    {
+      "badges": [
+        "Paid",
+        "Vision"
+      ],
+      "baseUrl": "https://router.huggingface.co/v1",
+      "cardRequired": true,
+      "checkedDate": "2026-12-18",
+      "company": "Hugging Face (routes to inference providers)",
+      "customModelAllowed": true,
+      "defaultModel": null,
+      "freeStatus": "paid",
+      "getKeyUrl": "https://huggingface.co/settings/tokens",
+      "group": "paid",
+      "id": "huggingface",
+      "keyEnvFallbacks": [
+        "HUGGING_FACE_HUB_TOKEN"
+      ],
+      "keyEnvVar": "HF_TOKEN",
+      "keyLabel": "Hugging Face token",
+      "keyRequired": true,
+      "models": [],
+      "name": "Hugging Face",
+      "privacyNote": "Screenshots go to Hugging Face and on to the routed inference provider.",
+      "quotaNote": "Paid only: free accounts get no monthly inference credits since Nov 2026; PRO ($9/month) includes $2/month of credits. Downloading open weights for local Ollama/LM Studio remains free.",
+      "quotaReset": "Monthly (PRO credits)",
+      "roles": [
+        "planner"
+      ],
+      "vision": true,
+      "warningNote": "Also reachable as the hf: alias. Pick a current vision model and enter its exact ID."
+    },
+    {
+      "badges": [
+        "Local",
+        "Free",
+        "Private",
+        "Vision"
+      ],
+      "baseUrl": "http://localhost:11434/v1",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "Your computer",
+      "customModelAllowed": true,
+      "defaultModel": "qwen3-vl:4b-instruct",
+      "freeStatus": "local",
+      "getKeyUrl": "https://ollama.com/download",
+      "group": "local",
+      "id": "ollama",
+      "keyEnvVar": "OLLAMA_API_KEY",
+      "keyLabel": "Ollama API key (only for authenticated gateways)",
+      "keyRequired": false,
+      "models": [
+        {
+          "coordinateSpace": "norm1000",
+          "default": true,
+          "free": true,
+          "id": "qwen3-vl:4b-instruct",
+          "label": "Qwen3-VL 4B Instruct",
+          "note": "Local default when pulled; pull it in Ollama first.",
+          "vision": true
+        }
+      ],
+      "name": "Ollama (local)",
+      "privacyNote": "Screenshots never leave your computer.",
+      "quotaNote": "Free and unlimited on your own hardware; speed and quality depend on your PC and the pulled model. Needs a pulled vision model.",
+      "quotaReset": "—",
+      "roles": [
+        "planner",
+        "decider"
+      ],
+      "vision": true
+    },
+    {
+      "badges": [
+        "Local",
+        "Free",
+        "Private",
+        "Vision"
+      ],
+      "baseUrl": "http://localhost:1234/v1",
+      "cardRequired": false,
+      "checkedDate": "2026-12-18",
+      "company": "Your computer",
+      "customModelAllowed": true,
+      "defaultModel": null,
+      "freeStatus": "local",
+      "getKeyUrl": "https://lmstudio.ai/download",
+      "group": "local",
+      "id": "lmstudio",
+      "keyEnvVar": "OPENAI_COMPATIBLE_API_KEY",
+      "keyLabel": "API key (usually not needed locally)",
+      "keyRequired": false,
+      "models": [],
+      "name": "LM Studio (local)",
+      "privacyNote": "Screenshots never leave your computer (loopback server).",
+      "quotaNote": "Free and unlimited on your own hardware; load a vision model in LM Studio and enter its exact ID.",
+      "quotaReset": "—",
+      "roles": [
+        "planner",
+        "decider"
+      ],
+      "vision": true,
+      "warningNote": "The model must support image input or planning from screenshots will fail."
+    }
+  ],
+  "version": 1
+}
