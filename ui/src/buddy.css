@@ -1,0 +1,114 @@
+/* The buddy: ONE locked SVG rig everywhere (ui-spec §4/§10.6).
+   States change pose / body color / accessory only — never the character.
+   Solid fills only; no gradients, no glow. */
+.buddy-wrap { position: relative; display: inline-flex; flex-direction: column; align-items: center; }
+.buddy { position: relative; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.buddy svg { display: block; overflow: visible; }
+.buddy .body { fill: var(--buddy); transition: fill var(--dur-base) var(--ease); }
+.buddy .belly { fill: #ffffff; opacity: 0.28; }
+.buddy .wing { fill: var(--buddy-deep); transition: fill var(--dur-base) var(--ease); }
+.buddy .foot { fill: var(--buddy-deep); }
+.buddy .eye-ball { fill: #16181d; }
+.buddy .eye-hi { fill: #ffffff; }
+.buddy .mouth { stroke: #16181d; fill: none; stroke-width: 3; stroke-linecap: round; }
+.buddy .mouth-open { fill: #16181d; opacity: 0; }
+.buddy .brow { stroke: #16181d; stroke-width: 3; stroke-linecap: round; fill: none; opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
+.buddy .happy-eye, .buddy .dizzy-eye { stroke: #16181d; stroke-width: 3.4; stroke-linecap: round; fill: none; opacity: 0; }
+.buddy .thought { fill: var(--surface); stroke: var(--hairline-strong); stroke-width: 1.5; opacity: 0; }
+.buddy .ground { fill: rgba(16, 18, 22, 0.14); }
+.buddy .ring-burst { fill: none; stroke: var(--ok); stroke-width: 3; opacity: 0; }
+.buddy .ear-cup { fill: var(--ink); opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
+.buddy .pause-badge { opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
+.buddy .pause-badge rect { fill: var(--ink); }
+.buddy .pause-badge circle { fill: var(--surface); stroke: var(--hairline-strong); }
+
+.buddy-rig { transform-box: fill-box; transform-origin: 50% 92%; animation: buddy-breathe 3.6s var(--ease) infinite; }
+@keyframes buddy-breathe { 0%, 100% { transform: scale(1, 1); } 50% { transform: scale(1.015, 0.985) translateY(0.6px); } }
+.buddy .eyes-wrap { transform-box: fill-box; transform-origin: center; animation: buddy-blink 4.8s var(--ease) infinite; }
+@keyframes buddy-blink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(0.08); } }
+.buddy .wing-l, .buddy .wing-r { transform-box: fill-box; }
+.buddy .wing-l { transform-origin: 90% 20%; }
+.buddy .wing-r { transform-origin: 10% 20%; }
+.buddy .pupils { transition: transform 120ms var(--ease); }
+.buddy .head-tilt { transform-box: fill-box; transform-origin: 50% 85%; transition: transform var(--dur-base) var(--ease); }
+
+/* Listening rings (HTML, behind buddy) */
+.buddy-rings { position: absolute; inset: -14px; pointer-events: none; opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
+.buddy-rings span { position: absolute; inset: 0; border: 1.5px solid var(--accent); border-radius: 50%; opacity: 0; animation: buddy-ring 1.6s var(--ease) infinite; }
+.buddy-rings span:nth-child(2) { animation-delay: 0.53s; }
+.buddy-rings span:nth-child(3) { animation-delay: 1.06s; }
+@keyframes buddy-ring { 0% { transform: scale(0.72); opacity: 0.55; } 100% { transform: scale(1.12); opacity: 0; } }
+
+/* ---------- States ---------- */
+.buddy[data-state="listening"] .buddy-rings { opacity: 1; }
+.buddy[data-state="listening"] .ear-cup { opacity: 1; }
+.buddy[data-state="listening"] .head-tilt { transform: rotate(-5deg); }
+.buddy[data-state="thinking"] .thought { opacity: 1; animation: thought-dot 1.2s var(--ease) infinite; }
+.buddy[data-state="thinking"] .thought-2 { animation-delay: 0.2s; }
+.buddy[data-state="thinking"] .thought-3 { animation-delay: 0.4s; }
+@keyframes thought-dot { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+.buddy[data-state="thinking"] .buddy-rig { animation: buddy-bob 1.8s var(--ease) infinite; }
+@keyframes buddy-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+.buddy[data-state="acting"] .wing-r { transform: rotate(-58deg); }
+.buddy[data-state="acting"] .head-tilt { transform: rotate(4deg); }
+.buddy[data-state="acting"] .buddy-rig { animation: buddy-bob 0.9s var(--ease) infinite; }
+.buddy[data-state="waiting"] .body { fill: #f2a600; }
+.buddy[data-state="waiting"] .wing, .buddy[data-state="waiting"] .foot { fill: #d48a00; }
+.buddy[data-state="waiting"] .brow { opacity: 1; }
+.buddy[data-state="done"] .ring-burst { animation: ring-burst var(--dur-slow) var(--ease) 1; }
+@keyframes ring-burst { 0% { opacity: 0.9; transform: scale(0.6); transform-origin: center; } 100% { opacity: 0; transform: scale(1.25); transform-origin: center; } }
+.buddy[data-state="done"] .buddy-rig { animation: buddy-hop var(--dur-slow) var(--ease-pop) 2; }
+.buddy[data-state="stopped"] .dizzy-eye { opacity: 1; }
+.buddy[data-state="stopped"] .eyes-wrap { opacity: 0; animation: none; }
+.buddy[data-state="error"] .body { fill: #e3365a; }
+.buddy[data-state="error"] .wing, .buddy[data-state="error"] .foot { fill: #c22647; }
+.buddy[data-state="error"] .brow { opacity: 1; }
+.buddy[data-state="error"] .buddy-rig { animation: buddy-shake 0.45s var(--ease) 1; }
+@keyframes buddy-shake { 0%, 100% { transform: translateX(0); } 25% { transform: translateX(-4px); } 75% { transform: translateX(4px); } }
+
+/* ---------- Idle antics (one at a time, always return to rest) ---------- */
+.buddy.antic-wave .wing-r { animation: antic-wave 1.1s var(--ease) 1; }
+@keyframes antic-wave { 0%, 100% { transform: rotate(0); } 20% { transform: rotate(-125deg); } 40% { transform: rotate(-95deg); } 60% { transform: rotate(-125deg); } 80% { transform: rotate(-95deg); } }
+.buddy.antic-hop .buddy-rig { animation: buddy-hop 0.9s var(--ease-pop) 2; }
+@keyframes buddy-hop { 0%, 100% { transform: translateY(0) scale(1, 1); } 30% { transform: translateY(-13px) scale(0.97, 1.04); } 55% { transform: translateY(0) scale(1.06, 0.9); } 75% { transform: translateY(-6px) scale(1, 1.02); } }
+.buddy.antic-spin .buddy-rig { animation: antic-spin 1.1s var(--ease-pop) 1; }
+@keyframes antic-spin { 0% { transform: rotate(0) scale(1, 1); } 25% { transform: scale(1.08, 0.88); } 60% { transform: rotate(360deg) scale(0.94, 1.06); } 100% { transform: rotate(360deg) scale(1, 1); } }
+.buddy.antic-stretch .buddy-rig { animation: antic-stretch 1.6s var(--ease) 1; }
+.buddy.antic-stretch .wing-l { animation: antic-arm-l 1.6s var(--ease) 1; }
+.buddy.antic-stretch .wing-r { animation: antic-arm-r 1.6s var(--ease) 1; }
+@keyframes antic-stretch { 0%, 100% { transform: scale(1, 1); } 40%, 65% { transform: scale(0.94, 1.13) translateY(-3px); } }
+@keyframes antic-arm-l { 0%, 100% { transform: rotate(0); } 40%, 65% { transform: rotate(140deg); } }
+@keyframes antic-arm-r { 0%, 100% { transform: rotate(0); } 40%, 65% { transform: rotate(-140deg); } }
+.buddy.antic-yawn .mouth-open { opacity: 1; }
+.buddy.antic-yawn .mouth { opacity: 0; }
+.buddy.antic-yawn .eyes-wrap { animation: none; transform: scaleY(0.12); }
+.buddy.antic-yawn .buddy-rig { animation: antic-stretch 1.8s var(--ease) 1; }
+.buddy.antic-peek .buddy-rig { animation: antic-peek 1.6s var(--ease) 1; }
+@keyframes antic-peek { 0%, 100% { transform: translateX(0) rotate(0); } 30%, 70% { transform: translateX(14px) rotate(9deg); } }
+.buddy.antic-scratch .wing-r { animation: antic-scratch 1.4s var(--ease) 1; }
+@keyframes antic-scratch { 0%, 100% { transform: rotate(0); } 25% { transform: rotate(-150deg); } 45% { transform: rotate(-132deg); } 65% { transform: rotate(-150deg); } 85% { transform: rotate(-132deg); } }
+.buddy.antic-look .pupils { animation: antic-look 1.8s var(--ease) 1; }
+@keyframes antic-look { 0%, 100% { transform: translate(0, 0); } 20%, 38% { transform: translate(-3.4px, 0); } 55%, 75% { transform: translate(3.4px, -1px); } }
+.buddy.antic-tilt .head-tilt { animation: antic-tilt 1.8s var(--ease) 1; }
+@keyframes antic-tilt { 0%, 100% { transform: rotate(0); } 30%, 60% { transform: rotate(-9deg); } 80% { transform: rotate(6deg); } }
+.buddy.antic-squash .buddy-rig { animation: antic-squash 0.9s var(--ease-pop) 1; }
+@keyframes antic-squash { 0%, 100% { transform: scale(1, 1); } 30% { transform: scale(1.14, 0.82); } 60% { transform: scale(0.92, 1.1) translateY(-5px); } }
+.buddy.antic-think .thought { opacity: 1; animation: thought-dot 1.2s var(--ease) infinite; }
+.buddy.antic-think .thought-2 { animation-delay: 0.2s; }
+.buddy.antic-think .thought-3 { animation-delay: 0.4s; }
+.buddy.antic-think .head-tilt { transform: rotate(-6deg); }
+
+/* Giggle on click */
+.buddy.giggle .buddy-rig { animation: antic-squash 0.7s var(--ease-pop) 2; }
+.buddy.giggle .happy-eye { opacity: 1; }
+.buddy.giggle .eyes-wrap { opacity: 0; animation: none; }
+
+/* Bubble + status pill placement inside buddy-wrap */
+.buddy-bubble { position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%); width: max-content; max-width: 300px; z-index: 5; }
+.buddy-bubble[hidden] { display: none; }
+.buddy-pill { margin-top: 6px; }
+.buddy-pill[hidden] { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .buddy-rig, .buddy .eyes-wrap, .buddy-rings span { animation: none !important; }
+}
