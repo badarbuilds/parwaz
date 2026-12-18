@@ -9,8 +9,10 @@ How it fits together:
 - `src-tauri/tauri.conf.json` → `plugins.updater`: endpoint
   `https://github.com/badarbuilds/parwaz/releases/latest/download/latest.json`,
   the public key every download is verified against, Windows install mode
-  `passive` (progress bar, no clicks). `bundle.createUpdaterArtifacts: true`
-  makes release builds emit a `.sig` next to the NSIS installer.
+  `passive` (progress bar, no clicks). `bundle.createUpdaterArtifacts: false` in the conf; `release.yml`
+  overrides it to `true` via `--config`, making release builds emit a
+  `.sig` next to the NSIS installer. Plain/local/CI builds therefore
+  never demand the signing key.
 - Rust: `tauri-plugin-updater` + `tauri-plugin-process` (relaunch after
   install), registered in `src-tauri/src/lib.rs`; permissions
   `updater:default` + `process:default` in `src-tauri/capabilities/default.json`.
@@ -171,9 +173,9 @@ wired it is really "when Parwaz starts"; rename in `views/settings.ts`.
 
 ## Local builds
 
-With `createUpdaterArtifacts: true`, a plain `tauri build` demands the
-signing key. For a local/CI build without updater artifacts (what
-`build-windows.yml` does):
+`createUpdaterArtifacts` is `false` in tauri.conf.json, so a plain
+`tauri build` needs no signing key. The explicit override
+`build-windows.yml` passes is harmless belt-and-braces:
 
 ```sh
 tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
@@ -183,7 +185,7 @@ To build signed artifacts locally instead, set the key in the environment
 (read from the key file, never hardcode it):
 
 ```sh
-TAURI_SIGNING_PRIVATE_KEY="$(cat ~/workspace/parwaz/updater-keys/parwaz-updater.key)" tauri build --bundles nsis
+TAURI_SIGNING_PRIVATE_KEY="$(cat ~/workspace/parwaz/updater-keys/parwaz-updater.key)" tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":true}}'
 ```
 
 ## Limits
