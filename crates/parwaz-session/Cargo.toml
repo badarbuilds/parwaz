@@ -1,0 +1,11 @@
+[package]
+name = "parwaz-session"
+description = "Parwaz session boundary: GUI command / session event channels and the dedicated session-thread handle. OS-neutral, no Tauri dependency."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+freefall-protocol.workspace = true
